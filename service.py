@@ -15,7 +15,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from features import FEATURE_NAMES, MIN_HISTORY, validate_history
-from research import METHODS, compare_methods, rolling_backtest, select_method
+from research import METHODS, compare_methods, predict_method, rolling_backtest, select_method
 
 logger = logging.getLogger("forecast")
 
@@ -55,6 +55,21 @@ def load_model(directory: Path) -> tuple[dict, list]:
     return metadata, models
 
 
+def load_next_day_model(directory: Path, metadata: dict) -> list | None:
+    next_day_models = None
+    if "evaluation_forecast_policy" in metadata:
+        if metadata["evaluation_forecast_policy"] != "next-day-v1":
+            raise ValueError("unsupported evaluation forecast policy")
+        next_day_models = []
+        for index in range(3):
+            name = f"next-day-segment-{index}.txt"
+            path = directory / name
+            if hashlib.sha256(path.read_bytes()).hexdigest() != metadata["checksums"][name]:
+                raise ValueError(f"model checksum mismatch: {name}")
+            next_day_models.append(lgb.Booster(model_file=str(path)))
+    return next_day_models
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.model = None
@@ -62,7 +77,9 @@ async def lifespan(app: FastAPI):
     model_dir = os.environ.get("MODEL_DIR")
     if model_dir:
         try:
-            app.state.model = load_model(Path(model_dir))
+            directory = Path(model_dir)
+            metadata, models = load_model(directory)
+            app.state.model = metadata, models, load_next_day_model(directory, metadata)
             app.state.error = None
         except (OSError, ValueError, KeyError, json.JSONDecodeError, lgb.basic.LightGBMError) as error:
             app.state.error = f"Model could not be loaded: {error}"
@@ -94,7 +111,7 @@ def forecasts(body: ForecastRequest, request: Request, x_forecast_token: str | N
         raise HTTPException(503, "Forecast model is unavailable")
     if len({item.variant_id for item in body.variants}) != len(body.variants):
         raise HTTPException(422, "Duplicate variant_id")
-    metadata, models = model
+    metadata, models, next_day_models = model
     results = []
     for item in body.variants:
         rows = [row.model_dump(mode="json") for row in item.history]
@@ -120,6 +137,14 @@ def forecasts(body: ForecastRequest, request: Request, x_forecast_token: str | N
         selected = select_method(scores)
         predictions = compare_methods(models, known_history, impute)
         totals = predictions[selected]
+        if next_day_models is None:
+            next_day_forecast = {"status": "UNAVAILABLE", "reason": "MODEL_NOT_CONFIGURED"}
+        else:
+            next_totals = predict_method(selected, next_day_models, known_history, impute)
+            next_day_forecast = {
+                "status": "OK", "policy": "next-day-v1", "model": selected.upper(),
+                "totals": dict(zip(("d7", "d14", "d28"), next_totals)),
+            }
         score = scores[selected]
         recent = rows[-28:]
         active_share = sum(row["units_sold"] > 0 for row in recent) / len(recent)
@@ -142,6 +167,7 @@ def forecasts(body: ForecastRequest, request: Request, x_forecast_token: str | N
                 "days_15_28": totals[2] - totals[1],
             },
             "totals": {"d7": totals[0], "d14": totals[1], "d28": totals[2]},
+            "next_day_forecast": next_day_forecast,
             "confidence": confidence,
             "wape": wape,
             "bias": score["bias"],

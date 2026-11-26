@@ -12,6 +12,7 @@ import numpy as np
 from features import FEATURE_NAMES, MIN_HISTORY, feature_vector, observed_values
 
 SEGMENTS = ((0, 7), (7, 14), (14, 28))
+NEXT_DAY_SEGMENTS = ((1, 8), (8, 15), (15, 29))
 HORIZONS = (7, 14, 28)
 METHODS = ("mean_28", "ses", "croston_sba", "lightgbm")
 
@@ -39,33 +40,41 @@ def baseline(history: list[dict], method: str, impute: bool) -> float:
     raise ValueError(f"unknown baseline {method}")
 
 
-def train_rows(variants: list[dict], train_end: int, impute: bool) -> tuple:
+def train_rows(variants: list[dict], train_end: int, impute: bool,
+               segments: tuple = SEGMENTS) -> tuple:
     features, targets = [], [[], [], []]
+    label_start, label_end = segments[0][0], segments[-1][1]
     for variant in variants:
         rows = variant["days"]
-        for end in range(MIN_HISTORY, train_end - 28 + 1, 7):
-            future = rows[end : end + 28]
+        for end in range(MIN_HISTORY, train_end - label_end + 1, 7):
+            future = rows[end : end + label_end]
             # Censored labels are not treated as actual demand during training.
-            if len(future) != 28 or any(row["stockout"] is not False for row in future):
+            if len(future) != label_end or any(row["stockout"] is not False for row in future[label_start:]):
                 continue
             features.append(feature_vector(rows[:end], impute))
-            for index, (start, stop) in enumerate(SEGMENTS):
+            for index, (start, stop) in enumerate(segments):
                 targets[index].append(sum(row["units_sold"] for row in future[start:stop]))
     if len(features) < 20:
         raise ValueError("not enough uncensored training windows; increase dataset size or stock availability")
     return np.asarray(features, dtype=float), [np.asarray(target, dtype=float) for target in targets]
 
 
-def train_models(features: np.ndarray, targets: list[np.ndarray], seed: int) -> list:
+def train_models(features: np.ndarray, targets: list[np.ndarray], seed: int,
+                 feature_names: tuple = FEATURE_NAMES, objective: str = "regression") -> list:
+    if objective not in ("regression", "poisson"):
+        raise ValueError(f"unsupported training objective: {objective}")
+    if objective == "poisson" and any(
+            not np.isfinite(target).all() or np.any(target < 0) or not np.any(target > 0) for target in targets):
+        raise ValueError("Poisson targets must be nonnegative and contain a positive value")
     models = []
     for target in targets:
         model = lgb.train(
             {
-                "objective": "regression", "learning_rate": 0.05, "num_leaves": 15,
+                "objective": objective, "learning_rate": 0.05, "num_leaves": 15,
                 "min_data_in_leaf": 15, "seed": seed, "num_threads": 1,
                 "verbosity": -1, "deterministic": True, "force_col_wise": True,
             },
-            lgb.Dataset(features, label=target, feature_name=list(FEATURE_NAMES)),
+            lgb.Dataset(features, label=target, feature_name=list(feature_names)),
             num_boost_round=100,
         )
         models.append(model)
@@ -210,12 +219,38 @@ def evaluate(variants: list[dict], models: list, start: int, end: int, impute: b
     }
 
 
+def evaluate_next_day(variants: list[dict], models: list, start: int, end: int, impute: bool) -> list:
+    results = {}
+    for variant in variants:
+        rows = variant["days"]
+        for origin in range(start, end - 29 + 1, 28):
+            predictions = compare_methods(models, rows[:origin], impute)
+            for index, horizon in enumerate(HORIZONS):
+                window = rows[origin + 1:origin + 1 + horizon]
+                clean = all(row["stockout"] is False for row in window)
+                latent = sum(row["latent_demand"] for row in window)
+                observed = sum(row["units_sold"] for row in window)
+                for method, values in predictions.items():
+                    for group in ("all", variant["scenario"]):
+                        entry = results.setdefault((method, horizon, group), {"latent": [], "observed_uncensored": []})
+                        entry["latent"].append((latent, values[index]))
+                        if clean:
+                            entry["observed_uncensored"].append((observed, values[index]))
+    return [
+        {"model": model, "horizon": horizon, "group": group,
+         "latent": metrics(values["latent"]), "observed_uncensored": metrics(values["observed_uncensored"])}
+        for (model, horizon, group), values in sorted(results.items())
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="new directory for model and report")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-impute", action="store_true")
+    parser.add_argument("--next-day-evaluation", action="store_true",
+                        help="also train separate day 2–29 segments for full-day evaluation")
     args = parser.parse_args()
     dataset_bytes = args.dataset.read_bytes()
     dataset = json.loads(dataset_bytes)
@@ -231,6 +266,10 @@ def main() -> None:
     seen = [v for i, v in enumerate(variants) if i % 5 != 0]
     x, y = train_rows(seen, train_end, not args.no_impute)
     models = train_models(x, y, args.seed)
+    next_day_models = None
+    if args.next_day_evaluation:
+        next_x, next_y = train_rows(seen, train_end, not args.no_impute, NEXT_DAY_SEGMENTS)
+        next_day_models = train_models(next_x, next_y, args.seed)
     report = {
         "dataset_sha256": hashlib.sha256(dataset_bytes).hexdigest(),
         "dataset_seed": dataset["seed"],
@@ -248,12 +287,25 @@ def main() -> None:
         "test_seen_skus": evaluate(seen, models, validation_end, days, not args.no_impute),
         "test_heldout_skus": evaluate(heldout, models, validation_end, days, not args.no_impute),
     }
+    if next_day_models is not None:
+        report["next_day_evaluation"] = {
+            "policy": "next-day-v1", "train_windows": len(next_x),
+            "window": "days 2–8, 2–15 and 2–29 after the last observed day",
+            "validation_seen_skus": evaluate_next_day(seen, next_day_models, train_end, validation_end, not args.no_impute),
+            "test_seen_skus": evaluate_next_day(seen, next_day_models, validation_end, days, not args.no_impute),
+            "test_heldout_skus": evaluate_next_day(heldout, next_day_models, validation_end, days, not args.no_impute),
+        }
     args.out.mkdir(parents=True, exist_ok=False)
     checksums = {}
     for index, model in enumerate(models):
         name = f"segment-{index}.txt"
         model.save_model(str(args.out / name))
         checksums[name] = hashlib.sha256((args.out / name).read_bytes()).hexdigest()
+    if next_day_models is not None:
+        for index, model in enumerate(next_day_models):
+            name = f"next-day-segment-{index}.txt"
+            model.save_model(str(args.out / name))
+            checksums[name] = hashlib.sha256((args.out / name).read_bytes()).hexdigest()
     metadata = {
         "model_version": f"synthetic-lgbm-{args.seed}-{report['dataset_sha256'][:12]}-{'raw' if args.no_impute else 'imputed'}",
         "dataset_kind": "synthetic",
@@ -261,6 +313,9 @@ def main() -> None:
         "impute_censored_history": not args.no_impute,
         "checksums": checksums,
     }
+    if next_day_models is not None:
+        metadata["model_version"] += "-next-day-v1"
+        metadata["evaluation_forecast_policy"] = "next-day-v1"
     (args.out / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     (args.out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Trained on {len(x)} windows; model and report: {args.out}")

@@ -2,7 +2,7 @@ import unittest
 from datetime import date
 from unittest.mock import patch
 
-from research import metrics, rolling_backtest, select_method, simulate_policy, train_rows
+from research import NEXT_DAY_SEGMENTS, evaluate_next_day, metrics, rolling_backtest, select_method, simulate_policy, train_rows
 from synthetic import generate
 
 
@@ -25,6 +25,28 @@ class ResearchTests(unittest.TestCase):
         self.assertTrue((before_x == after_x).all())
         for before, after in zip(before_y, after_y):
             self.assertTrue((before == after).all())
+
+    def test_next_day_training_targets_skip_first_day_and_stop_at_train_boundary(self):
+        days = [{"units_sold": i, "stockout": False} for i in range(90)]
+        variants = [{"days": days} for _ in range(20)]
+        x, y = train_rows(variants, 57, False, NEXT_DAY_SEGMENTS)
+        self.assertEqual(len(x), 20)
+        self.assertEqual([target[0] for target in y], [sum(range(29, 36)), sum(range(36, 43)), sum(range(43, 57))])
+        days[28]["stockout"] = True
+        days[28]["units_sold"] = 10000
+        days[57]["units_sold"] = 10000
+        after_x, after_y = train_rows(variants, 57, False, NEXT_DAY_SEGMENTS)
+        self.assertTrue((x == after_x).all())
+        self.assertTrue(all((a == b).all() for a, b in zip(y, after_y)))
+
+    def test_next_day_evaluation_scores_exact_future_window(self):
+        days = [{"units_sold": i, "latent_demand": i, "stockout": False} for i in range(70)]
+        variant = {"scenario": "test", "days": days}
+        with patch("research.compare_methods", return_value={"mean_28": [0, 0, 0]}):
+            rows = evaluate_next_day([variant], [], 28, 57, False)
+        all_rows = {row["horizon"]: row for row in rows if row["group"] == "all"}
+        self.assertEqual(all_rows[7]["observed_uncensored"]["mae"], sum(range(29, 36)))
+        self.assertEqual(all_rows[28]["latent"]["mae"], sum(range(29, 57)))
 
     def test_policy_compares_same_latent_demand_and_respects_lead_time(self):
         future = [{"latent_demand": 1} for _ in range(7)]

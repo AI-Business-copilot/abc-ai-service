@@ -1,14 +1,19 @@
 $ErrorActionPreference = 'Stop'
 
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
-$model = Join-Path $PSScriptRoot 'artifacts\run-42'
+$model = Join-Path $PSScriptRoot 'artifacts\run-next-day-42'
+$legacyModel = Join-Path $PSScriptRoot 'artifacts\run-42'
 $backendEnv = Join-Path $PSScriptRoot '..\abc-backend\.env'
 
 if (-not (Test-Path -LiteralPath $python)) {
     throw 'Python environment not found. Create .venv and install requirements.txt first.'
 }
 if (-not (Test-Path -LiteralPath (Join-Path $model 'metadata.json'))) {
-    throw 'Model not found at artifacts\run-42. Generate a model as described in README.md.'
+    if (-not (Test-Path -LiteralPath (Join-Path $legacyModel 'metadata.json'))) {
+        throw 'Model not found. Generate a model as described in README.md.'
+    }
+    Write-Warning 'Using legacy model; next-day evaluation forecasts are unavailable. See README.md.'
+    $model = $legacyModel
 }
 if (-not (Test-Path -LiteralPath $backendEnv)) {
     throw 'Backend .env not found. Configure FORECAST_RESEARCH_TOKEN first.'
