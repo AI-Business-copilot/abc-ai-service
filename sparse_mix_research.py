@@ -510,7 +510,7 @@ def run(dataset: Path, profiles_path: Path, model_dir: Path, out: Path, seed: in
         "service_model_checksums": metadata["checksums"],
         "code_sha256": {name: file_hash(Path(__file__).with_name(name))
                         for name in ("sparse_mix_research.py", "aligned_benchmark.py", "proxy_synthetic.py",
-                                     "direct_transfer.py", "ml_priority_research.py", "research.py", "features.py",
+                                     "direct_transfer.py", "ml_priority_research.py", "research.py", "forecast_core.py", "features.py",
                                      "source_profiles.py", "observed_research.py", "synthetic.py",
                                      "sampling.py", "hm_data.py", "service.py")},
         "lightgbm_version": lgb.__version__, "numpy_version": np.__version__, "seed": seed,

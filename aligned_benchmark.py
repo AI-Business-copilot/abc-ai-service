@@ -317,7 +317,7 @@ def run(dataset: Path, profiles_path: Path, out: Path, seed: int, train_skus: in
         "source_product_counts": product_counts,
         "code_sha256": {name: file_hash(Path(__file__).with_name(name))
                         for name in ("aligned_benchmark.py", "direct_transfer.py", "ml_priority_research.py",
-                                     "research.py", "features.py", "proxy_synthetic.py", "observed_research.py",
+                                     "research.py", "forecast_core.py", "features.py", "proxy_synthetic.py", "observed_research.py",
                                      "source_profiles.py", "hm_data.py", "synthetic.py", "sampling.py",
                                      "service.py")},
         "lightgbm_version": lgb.__version__, "numpy_version": np.__version__, "seed": seed,

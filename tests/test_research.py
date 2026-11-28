@@ -64,7 +64,7 @@ class ResearchTests(unittest.TestCase):
             seen.append(len(history))
             return [14, 28, 56]
 
-        with patch("research.predict", side_effect=fake_predict):
+        with patch("forecast_core.predict", side_effect=fake_predict):
             scores = rolling_backtest(rows, [], True)
         self.assertEqual(seen, [49, 35, 28])
         self.assertTrue(all(score["count"] == 3 for score in scores.values()))
@@ -89,7 +89,7 @@ class ResearchTests(unittest.TestCase):
     def test_backtest_skips_origins_with_unknown_recent_stock_history(self):
         rows = [{"units_sold": 2, "stockout": False} for _ in range(56)]
         rows[27]["stockout"] = None
-        with patch("research.predict", return_value=[14, 28, 56]):
+        with patch("forecast_core.predict", return_value=[14, 28, 56]):
             scores = rolling_backtest(rows, [], True)
         self.assertTrue(all(score["count"] == 0 for score in scores.values()))
 

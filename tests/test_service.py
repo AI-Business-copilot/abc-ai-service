@@ -1,5 +1,7 @@
 import os
 import hashlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import date
@@ -36,7 +38,7 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as error:
                 forecasts(body, self.request, "wrong")
             self.assertEqual(error.exception.status_code, 401)
-            with patch("research.predict", return_value=[7.0, 15.0, 31.0]):
+            with patch("forecast_core.predict", return_value=[7.0, 15.0, 31.0]):
                 result = forecasts(body, self.request, "local-test")["results"][0]
         self.assertEqual(result["model"], "MEAN_28")
         self.assertEqual(sum(result["segments"].values()), result["totals"]["d28"])
@@ -50,7 +52,7 @@ class ServiceTests(unittest.TestCase):
                                variants=[{"variant_id": "sku", "history": self.history}])
         self.request.app.state.model = (self.metadata, [], ["shifted"])
         with patch.dict(os.environ, {"FORECAST_API_TOKEN": "local-test"}), \
-             patch("research.predict", return_value=[7, 14, 28]), \
+             patch("forecast_core.predict", return_value=[7, 14, 28]), \
              patch("service.predict_method", return_value=[8, 17, 35]) as predict:
             result = forecasts(body, self.request, "local-test")["results"][0]
         self.assertEqual(result["next_day_forecast"], {
@@ -64,7 +66,7 @@ class ServiceTests(unittest.TestCase):
                                variants=[{"variant_id": "sku", "history": self.history}])
         self.request.app.state.model = (self.metadata, [], ["shifted"])
         with patch.dict(os.environ, {"FORECAST_API_TOKEN": "local-test"}), \
-             patch("research.predict", return_value=[7, 14, 28]), \
+             patch("forecast_core.predict", return_value=[7, 14, 28]), \
              patch("service.select_method", return_value="lightgbm"), \
              patch("service.predict_method", return_value=[8, 17, 35]) as predict:
             result = forecasts(body, self.request, "local-test")["results"][0]
@@ -142,11 +144,18 @@ class ServiceTests(unittest.TestCase):
             seen.append(rows)
             return [7, 14, 28]
 
-        with patch.dict(os.environ, {"FORECAST_API_TOKEN": "local-test"}), patch("research.predict", side_effect=fake_predict):
+        with patch.dict(os.environ, {"FORECAST_API_TOKEN": "local-test"}), patch("forecast_core.predict", side_effect=fake_predict):
             result = forecasts(body, self.request, "local-test")["results"][0]
         self.assertEqual(result["status"], "OK")
         self.assertEqual(len(seen[-1]), 45)
         self.assertTrue(all(row["stockout"] is False for rows in seen for row in rows))
+
+    def test_service_import_does_not_load_training_module(self):
+        subprocess.run(
+            [sys.executable, "-c", "import service, sys; assert 'research' not in sys.modules"],
+            cwd=Path(__file__).resolve().parent.parent,
+            check=True,
+        )
 
 
 if __name__ == "__main__":

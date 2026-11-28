@@ -317,7 +317,7 @@ def run(dataset: Path, profile_path: Path, out: Path, seed: int, train_skus: int
         "target": manifest["target"], "source_manifest_sha256": file_hash(dataset / "manifest.json"),
         "source_daily_sha256": manifest["normalized_sha256"], "profiles_sha256": file_hash(profile_path),
         "code_sha256": {name: file_hash(Path(__file__).with_name(name))
-                        for name in ("ml_priority_research.py", "direct_transfer.py", "research.py", "proxy_synthetic.py",
+                        for name in ("ml_priority_research.py", "direct_transfer.py", "research.py", "forecast_core.py", "proxy_synthetic.py",
                                      "hm_data.py", "observed_research.py", "features.py")},
         "source_product_counts": product_counts,
         "source_train_end": manifest["train_end"], "source_validation_end": manifest["validation_end"],

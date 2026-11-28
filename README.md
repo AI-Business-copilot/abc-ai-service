@@ -5,6 +5,19 @@ kết quả và áp dụng rule cảnh báo, gợi ý nhập hàng; chủ cửa 
 PO nháp. LightGBM hiện được huấn luyện trên dữ liệu giả lập, không phải bằng
 chứng về độ chính xác tại cửa hàng thật.
 
+## Phạm vi service và nghiên cứu
+
+- Service vận hành gồm `service.py`, logic dự báo và backtest dùng chung trong
+  `forecast_core.py`, và đặc trưng trong `features.py`. Service tải artifact
+  đã huấn luyện; không import hoặc chạy pipeline huấn luyện `research.py`.
+- `synthetic.py` tạo dữ liệu mô phỏng; `research.py` huấn luyện, đánh giá và
+  xuất artifact. Các script benchmark, audit và thí nghiệm khác là nghiên cứu,
+  không tự thay model service. `research.py` tiếp tục cung cấp các hàm dự báo
+  dùng chung cho những script nghiên cứu hiện có.
+- Sửa code nghiên cứu hoặc tạo artifact mới không tự cập nhật service. Model
+  đang dùng chỉ thay đổi khi người vận hành cấu hình artifact và khởi động lại
+  service; cần đánh giá trước khi thay.
+
 ## Thiết lập trên Windows
 
 Yêu cầu Python 3.12 và terminal PowerShell trong VS Code. Cài Python chính thức,

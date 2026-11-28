@@ -194,7 +194,7 @@ def run(sales: Path, audit_path: Path, out: Path, seed: int = 42) -> dict:
         "source_audit_sha256": file_hash(audit_path),
         "code_sha256": {name: file_hash(Path(__file__).with_name(name))
                         for name in ("favorita_research.py", "ml_priority_research.py",
-                                     "research.py", "features.py", "hm_data.py")},
+                                     "research.py", "forecast_core.py", "features.py", "hm_data.py")},
         "families": list(FAMILIES), "seed": seed,
         "split": {"train_end": TRAIN_END.isoformat(), "validation_end": VALIDATION_END.isoformat(),
                   "test_end": TEST_END.isoformat(), "anchor": ANCHOR.isoformat(),

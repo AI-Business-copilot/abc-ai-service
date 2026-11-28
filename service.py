@@ -15,7 +15,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from features import FEATURE_NAMES, MIN_HISTORY, validate_history
-from research import METHODS, compare_methods, predict_method, rolling_backtest, select_method
+from forecast_core import METHODS, compare_methods, predict_method, rolling_backtest, select_method
 
 logger = logging.getLogger("forecast")
 

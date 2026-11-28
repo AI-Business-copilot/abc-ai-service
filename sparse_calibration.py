@@ -252,7 +252,7 @@ def run(dataset: Path, profiles_path: Path, out: Path, seed: int,
         "source_daily_sha256": manifest["normalized_sha256"], "profiles_sha256": file_hash(profiles_path),
         "code_sha256": {name: file_hash(Path(__file__).with_name(name))
                         for name in ("sparse_calibration.py", "ml_priority_research.py", "direct_transfer.py",
-                                     "research.py", "proxy_synthetic.py", "features.py")},
+                                     "research.py", "forecast_core.py", "proxy_synthetic.py", "features.py")},
         "seed": seed, "train_skus": train_skus, "eval_skus": eval_skus, "days": days,
         "source_product_counts": product_counts, "training_windows": training,
         "calibration_policy": "Product-hash halves of validation; pooled real and simulated domains equally weighted. "
