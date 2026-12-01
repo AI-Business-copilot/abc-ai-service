@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+$modelV2 = Join-Path $PSScriptRoot 'artifacts\models\v2-deploy-synthetic-v3'
 $model = Join-Path $PSScriptRoot 'artifacts\run-next-day-42'
 $legacyModel = Join-Path $PSScriptRoot 'artifacts\run-42'
 $backendEnv = Join-Path $PSScriptRoot '..\abc-backend\.env'
@@ -8,12 +9,16 @@ $backendEnv = Join-Path $PSScriptRoot '..\abc-backend\.env'
 if (-not (Test-Path -LiteralPath $python)) {
     throw 'Python environment not found. Create .venv and install requirements.txt first.'
 }
+if (-not (Test-Path -LiteralPath (Join-Path $modelV2 'metadata.json'))) {
+    throw 'v2 model not found. Train it as described in README.md (python -m abcml.training deploy-train).'
+}
 if (-not (Test-Path -LiteralPath (Join-Path $model 'metadata.json'))) {
     if (-not (Test-Path -LiteralPath (Join-Path $legacyModel 'metadata.json'))) {
-        throw 'Model not found. Generate a model as described in README.md.'
+        $model = $null
+    } else {
+        Write-Warning 'Using legacy model; next-day evaluation forecasts are unavailable. See README.md.'
+        $model = $legacyModel
     }
-    Write-Warning 'Using legacy model; next-day evaluation forecasts are unavailable. See README.md.'
-    $model = $legacyModel
 }
 if (-not (Test-Path -LiteralPath $backendEnv)) {
     throw 'Backend .env not found. Configure FORECAST_RESEARCH_TOKEN first.'
@@ -32,7 +37,8 @@ if ($token -notmatch '^[A-Za-z0-9_-]+$') {
     throw 'FORECAST_RESEARCH_TOKEN must be nonempty and contain only letters, digits, underscores or hyphens.'
 }
 
-$env:MODEL_DIR = (Resolve-Path -LiteralPath $model).Path
+$env:MODEL_V2_DIR = (Resolve-Path -LiteralPath $modelV2).Path
+if ($model) { $env:MODEL_DIR = (Resolve-Path -LiteralPath $model).Path }
 $env:FORECAST_API_TOKEN = $token
 Push-Location $PSScriptRoot
 $previousPreference = $ErrorActionPreference

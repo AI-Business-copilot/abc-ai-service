@@ -1,4 +1,4 @@
-"""Internal research forecast API. Configure MODEL_DIR and FORECAST_API_TOKEN."""
+"""Forecast API. Configure FORECAST_API_TOKEN and MODEL_V2_DIR (v2) and/or MODEL_DIR (legacy v1)."""
 
 import hashlib
 import hmac
@@ -14,6 +14,8 @@ import lightgbm as lgb
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
+from abcml.serving import app as v2_api
+from abcml.serving import app as v2_api
 from features import FEATURE_NAMES, MIN_HISTORY, validate_history
 from forecast_core import METHODS, compare_methods, predict_method, rolling_backtest, select_method
 
@@ -84,10 +86,12 @@ async def lifespan(app: FastAPI):
         except (OSError, ValueError, KeyError, json.JSONDecodeError, lgb.basic.LightGBMError) as error:
             app.state.error = f"Model could not be loaded: {error}"
             logger.error("%s", app.state.error)
+    v2_api.load_into(app)
     yield
 
 
-app = FastAPI(title="POS forecasting research", version="1", lifespan=lifespan)
+app = FastAPI(title="POS forecasting", version="2", lifespan=lifespan)
+app.include_router(v2_api.router)
 
 
 @app.get("/health")
@@ -96,6 +100,7 @@ def health(request: Request):
     return {
         "ready": model is not None and bool(os.environ.get("FORECAST_API_TOKEN")),
         "model_version": model[0]["model_version"] if model else None,
+        "v2": v2_api.health(request.app),
     }
 
 

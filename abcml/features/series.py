@@ -59,13 +59,14 @@ def category_ids(category: str | None, sector: str | None = None) -> tuple:
     return category_id, sector_id
 
 
-def batch_from_payload(as_of: date, category: str | None, sector: str | None, history: list,
-                       plan: list) -> SeriesBatch:
+def batch_from_payload(as_of: date, category: str | None, sector: str | None, history: list, plan: list,
+                       age_days: int | None = None) -> SeriesBatch:
     """Build a one-series batch from service-style rows.
 
     history: consecutive days ending at as_of, each {date, units_sold, stockout (bool|None),
              optional discount, optional store_open}.
     plan: the next HORIZON days, each {date, optional discount, optional store_open}.
+    age_days: true age of the series when `history` is shorter than its life (the backend keeps a short window).
     The forecast origin is the day after as_of.
     """
     origin = as_of + timedelta(days=1)
@@ -95,7 +96,7 @@ def batch_from_payload(as_of: date, category: str | None, sector: str | None, hi
     return SeriesBatch(
         origin=origin,
         category_id=np.array([category_id]), sector_id=np.array([sector_id]),
-        days_listed=np.array([min(len(history), schema.MAX_DAYS_LISTED)]),
+        days_listed=np.array([min(max(age_days or 0, len(history)), schema.MAX_DAYS_LISTED)]),
         units=padded(column(recent, "units_sold", 0.0, np.float32), 0.0)[None, :],
         stockout=padded(stockout, 0)[None, :],
         listed=padded(np.ones(len(recent), dtype=bool), False)[None, :],
@@ -104,3 +105,16 @@ def batch_from_payload(as_of: date, category: str | None, sector: str | None, hi
         future_discount=column(plan, "discount", 0.0, np.float32)[None, :],
         future_open=column(plan, "store_open", True, bool)[None, :],
     )
+
+
+_STACKED = ("category_id", "sector_id", "days_listed", "units", "stockout", "listed", "store_open", "discount",
+            "future_discount", "future_open")
+
+
+def stack_batches(batches: list) -> SeriesBatch:
+    """Concatenate batches that share one origin into a single batch."""
+    first = batches[0]
+    if any(batch.origin != first.origin for batch in batches):
+        raise ValueError("batches must share the same origin")
+    return SeriesBatch(origin=first.origin,
+                       **{name: np.concatenate([getattr(batch, name) for batch in batches]) for name in _STACKED})

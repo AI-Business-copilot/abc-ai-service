@@ -20,9 +20,16 @@ EVAL_SHIFTS = tuple(f"oracle_shift_{window}" for window in EVAL_WINDOWS)
 
 
 class DatasetView:
-    """Everything a batch may read from a dataset. Only history and the planned window are exposed."""
+    """Everything a batch may read from a dataset. Only history and the planned window are exposed.
 
-    def __init__(self, ds: SimDataset):
+    `history_cap` limits how many days before an origin are visible, as in a backend that only keeps a short
+    window of sales; `days_listed` still reports the true age of the series.
+    """
+
+    def __init__(self, ds: SimDataset, history_cap: int | None = None):
+        if history_cap is not None and not schema.MIN_HISTORY <= history_cap <= schema.HISTORY_DAYS:
+            raise ValueError("history_cap must be between MIN_HISTORY and HISTORY_DAYS")
+        self.history_cap = history_cap or schema.HISTORY_DAYS
         self.ds = ds
         self.dates = ds["dates"].astype("datetime64[D]")
         self.units = ds["units_sold"].astype(np.float32)
@@ -38,8 +45,11 @@ class DatasetView:
     def listed_before(self, origin: int) -> np.ndarray:
         return self.listed_days[:, origin - 1] if origin > 0 else np.zeros(len(self.units), dtype=int)
 
+    def _start(self, origin: int) -> int:
+        return max(0, origin - self.history_cap)
+
     def _history(self, array: np.ndarray, sku: np.ndarray, origin: int, fill) -> np.ndarray:
-        window = array[sku, max(0, origin - schema.HISTORY_DAYS):origin]
+        window = array[sku, self._start(origin):origin]
         pad = schema.HISTORY_DAYS - window.shape[1]
         return np.concatenate([np.full((len(sku), pad), fill, dtype=window.dtype), window], axis=1)
 
@@ -48,7 +58,7 @@ class DatasetView:
         horizon = schema.HORIZON
         if origin + horizon > self.units.shape[1]:
             raise ValueError("forecast window exceeds the dataset")
-        open_history = self.store_open[max(0, origin - schema.HISTORY_DAYS):origin]
+        open_history = self.store_open[self._start(origin):origin]
         open_history = np.concatenate([np.ones(schema.HISTORY_DAYS - len(open_history), dtype=bool), open_history])
         listed = self._history(self.listed, sku, origin, False)
         # Before a series is listed there is no store calendar in a service payload; treat those days as open.
@@ -99,7 +109,7 @@ def _origins(rng: np.random.Generator, skus: int, first: int, last: int, stride:
 
 def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
           first_origin_date: date | None = None, last_origin_date: date | None = None,
-          regular: bool = False) -> FeatureFrame:
+          regular: bool = False, history_cap: int | None = None) -> FeatureFrame:
     """Rows for origins at least MIN_HISTORY listed days after a series started.
 
     Origins of each series are `stride` days apart plus a random jitter in [0, stride), or with a fixed phase
@@ -107,7 +117,7 @@ def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
     """
     if stride < 1:
         raise ValueError("stride must be positive")
-    view = DatasetView(ds)
+    view = DatasetView(ds, history_cap)
     skus, days = ds.shape
     horizon = schema.HORIZON
     last = days - horizon
@@ -161,7 +171,8 @@ def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
         raise ValueError("no origins satisfy the requested range")
     joined = {name: np.concatenate(parts) for name, parts in chunks.items()}
     eval_only = {name: joined.pop(name) for name in ("oracle_rate", "oracle_latent_demand", *EVAL_SHIFTS)}
-    config = {"world_id": world_id, "stride": stride, "seed": seed, "dataset_seed": ds.config.get("seed")}
+    config = {"world_id": world_id, "stride": stride, "seed": seed, "dataset_seed": ds.config.get("seed"),
+              "history_cap": history_cap}
     return FeatureFrame(schema.FEATURE_NAMES, joined.pop("X"), joined.pop("y"), joined.pop("valid"),
                         joined.pop("baseline"), joined, eval_only, config)
 

@@ -9,7 +9,7 @@ from abcml import simulator
 from abcml.simulator import SimConfig, diagnostics
 
 TRAIN, VALIDATION, CALIBRATION, TEST = "train", "validation", "calibration", "test"
-ABLATION, STRESS = "ablation", "stress"
+ABLATION, STRESS, INTEGRATION = "ablation", "stress", "integration"
 ROLE_SEEDS = {
     TRAIN: tuple(range(101, 109)),
     ABLATION: tuple(range(121, 129)),
@@ -17,10 +17,12 @@ ROLE_SEEDS = {
     CALIBRATION: (211, 212),
     STRESS: (221, 222, 223, 224),
     TEST: (301, 302, 303, 304, 311, 312),
+    INTEGRATION: (401, 402, 403, 404, 411, 412),
 }
+LOCKED_ROLES = (TEST, INTEGRATION)  # opened once, by their own acceptance run
 TRAIN_EFFECT_SCALES = (0.8, 0.9, 1.0, 1.1, 1.2)
 TRAIN_PROMO_INTENSITIES = (0.8, 1.0, 1.2)
-TEST_EFFECT_SCALES = {311: 0.7, 312: 1.3}  # deliberately mis-specified worlds for the robustness study
+TEST_EFFECT_SCALES = {311: 0.7, 312: 1.3, 411: 0.7, 412: 1.3}  # deliberately mis-specified worlds
 # Development worlds with wrong assumptions: weaker and stronger drivers, fewer promotions, noisier coefficients.
 STRESS_CONFIGS = {
     221: {"effect_scale": 0.7}, 222: {"effect_scale": 1.3}, 223: {"promo_intensity": 0.5}, 224: {"world_jitter": 0.5},
@@ -34,6 +36,7 @@ PERIODS = {
     CALIBRATION: (date(2025, 1, 1), date(2025, 12, 31)),
     STRESS: (date(2025, 1, 1), date(2025, 12, 31)),
     TEST: (date(2026, 1, 1), date(2026, 12, 31)),
+    INTEGRATION: (date(2026, 1, 1), date(2026, 12, 31)),
 }
 
 
@@ -76,22 +79,30 @@ def require_role(seed: int, purpose: str) -> None:
     role = role_of(seed)
     if role != purpose:
         raise WorldRoleError(f"seed {seed} is reserved for {role}, not {purpose}")
-    if role == TEST and not _test_unlocked:
-        raise WorldRoleError("the test worlds are locked; they are only opened by the one-shot test run")
+    if role in LOCKED_ROLES and role not in _unlocked:
+        raise WorldRoleError(f"the {role} worlds are locked; they are only opened by their one-shot run")
 
 
-_test_unlocked = False
+_unlocked: set = set()
 
 
 @contextmanager
-def test_access():
-    """Open the locked test worlds; used only by the one-shot test run."""
-    global _test_unlocked
-    _test_unlocked = True
+def _access(role: str):
+    _unlocked.add(role)
     try:
         yield
     finally:
-        _test_unlocked = False
+        _unlocked.discard(role)
+
+
+def test_access():
+    """Open the locked test worlds; used only by the one-shot test run."""
+    return _access(TEST)
+
+
+def integration_access():
+    """Open the locked integration worlds; used only by the one-shot acceptance run of the deployed model."""
+    return _access(INTEGRATION)
 
 
 def load_world(root: Path, seed: int, purpose: str):

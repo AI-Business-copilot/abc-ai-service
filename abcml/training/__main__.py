@@ -7,7 +7,7 @@ from pathlib import Path
 from abcml.training import pipeline, worlds
 
 STAGES = ["worlds", "compare", "tune", "train", "calibrate", "explain", "package", "censoring", "ablation", "curve",
-          "mixture", "robustness", "dry-run", "test", "censoring-gate", "package-censored", "report", "ablation-extra"]
+          "mixture", "robustness", "dry-run", "test", "censoring-gate", "package-censored", "report", "ablation-extra", "deploy-cap", "deploy-category", "deploy-train", "serving-calibrate", "integration-dry-run", "integration"]
 
 
 def _candidates(items: list) -> tuple:
@@ -90,6 +90,34 @@ def main() -> None:
         from abcml.training import experiments
 
         experiments.ablation(args.root, args.run, extra=True)
+    elif args.stage == "deploy-cap":
+        from abcml.training import deployment
+
+        deployment.history_cap_experiment(args.root, args.run)
+    elif args.stage == "deploy-train":
+        from abcml.training import deployment
+
+        if args.out is None:
+            raise SystemExit("--out is required for deploy-train")
+        print(json.dumps(deployment.train_deploy(args.root, args.run, args.out), indent=2))
+    elif args.stage == "deploy-category":
+        from abcml.training import deployment
+
+        predictors, _ = _candidates(args.candidate)
+        deployment.unknown_category_experiment(args.root, args.run, next(iter(predictors.values())))
+    elif args.stage == "serving-calibrate":
+        from abcml.training import serving_calibration
+
+        if args.out is None:
+            raise SystemExit("--out (model directory) is required for serving-calibrate")
+        print(json.dumps(serving_calibration.run(args.root, args.run, args.out), indent=2))
+    elif args.stage in ("integration-dry-run", "integration"):
+        from abcml.training import integration_evaluation
+
+        if args.out is None:
+            raise SystemExit("--out (model directory) is required")
+        runner = integration_evaluation.dry_run if args.stage == "integration-dry-run" else integration_evaluation.run
+        print(json.dumps(runner(args.root, args.out, args.eval_out), indent=2, default=str))
     elif args.stage == "robustness":
         from abcml.training import experiments
 

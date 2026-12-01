@@ -49,6 +49,18 @@ class WorldRoleTests(unittest.TestCase):
             with self.assertRaisesRegex(worlds.WorldRoleError, "locked"):
                 worlds.load_world(root, 301, worlds.TEST)
 
+    def test_integration_worlds_are_locked_and_misspecified_ones_are_configured(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(worlds.WorldRoleError, "locked"):
+                worlds.load_world(Path(folder), 401, worlds.INTEGRATION)
+            with worlds.integration_access():
+                with self.assertRaises(FileNotFoundError):
+                    worlds.load_world(Path(folder), 401, worlds.INTEGRATION)
+                with self.assertRaisesRegex(worlds.WorldRoleError, "locked"):  # the test worlds stay locked
+                    worlds.load_world(Path(folder), 301, worlds.TEST)
+        self.assertEqual(worlds.world_config(411).effect_scale, 0.7)
+        self.assertEqual(worlds.world_config(401).effect_scale, 1.0)
+
     def test_world_configs_are_deterministic_and_diverse(self):
         self.assertEqual(worlds.world_config(104), worlds.world_config(104))
         scales = {worlds.world_config(seed).effect_scale for seed in worlds.ROLE_SEEDS[worlds.TRAIN]}

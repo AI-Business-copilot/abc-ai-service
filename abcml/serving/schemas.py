@@ -1,0 +1,50 @@
+"""Request schema of the v2 forecast API."""
+
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+
+from abcml.features import schema
+
+MAX_VARIANTS = 200
+MAX_HISTORY_DAYS = 730
+MAX_DISCOUNT = 0.9
+
+
+class HistoryDay(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    date: date
+    units_sold: StrictInt = Field(ge=0, le=1_000_000)
+    stockout: StrictBool | None = None  # null: the closing stock of that day cannot be verified
+    discount: float | None = Field(default=None, ge=0, le=MAX_DISCOUNT)  # realised average discount, null = none
+    store_open: StrictBool | None = None  # null = open
+
+
+class PlanDay(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    date: date
+    discount: float = Field(default=0.0, ge=0, le=MAX_DISCOUNT)  # planned effective discount of the day
+    store_open: StrictBool = True
+
+
+class VariantV2(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    variant_id: str = Field(min_length=1, max_length=100)
+    category: str | None = Field(default=None, max_length=200)
+    age_days: int | None = Field(default=None, ge=0, le=100_000)  # true age when the history window is shorter
+    history: list[HistoryDay] = Field(max_length=MAX_HISTORY_DAYS)
+    plan: list[PlanDay] = Field(min_length=schema.HORIZON, max_length=schema.HORIZON)
+
+
+class CalibrationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scale: float = Field(default=1.0, ge=0.5, le=1.5)  # shop-level level correction learned from past forecasts
+
+
+class RequestV2(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1, max_length=100)
+    as_of: date
+    min_series_days: StrictInt = Field(default=28, ge=28, le=MAX_HISTORY_DAYS)
+    calibration: CalibrationInput | None = None
+    variants: list[VariantV2] = Field(min_length=1, max_length=MAX_VARIANTS)

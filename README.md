@@ -3,17 +3,19 @@
 Python là nơi duy nhất tính dự báo và backtest. Node.js lấy dữ liệu POS, lưu kết quả và áp dụng rule
 cảnh báo, gợi ý nhập hàng; chủ cửa hàng vẫn phải duyệt PO nháp.
 
-**Trạng thái:** service đang chạy model LightGBM v1 huấn luyện trên dữ liệu giả lập đơn giản, chưa có
-khuyến mãi hay ngày lễ, và không thắng baseline `mean_28`. Đang xây dựng model v2 huấn luyện trên
-thế giới mô phỏng có cấu trúc, tham chiếu thị trường Việt Nam. Lộ trình và kế hoạch chi tiết từng
-giai đoạn: [docs/roadmap.md](docs/roadmap.md). Dữ liệu mô phỏng không chứng minh độ chính xác
-tại cửa hàng thật.
+**Trạng thái:** service v2 (`POST /v2/forecasts:predict`) đã nối vào backend: model LightGBM huấn luyện trên thế giới
+mô phỏng có cấu trúc (khuyến mãi, ngày lễ và Tết âm lịch, ngày nghỉ, hết hàng; tham chiếu thị trường Việt Nam),
+có khoảng dự báo hiệu chuẩn, giải thích và fallback về `mean_28`. API v1 và model v1 vẫn chạy để quay lại.
+Lộ trình và kế hoạch chi tiết từng giai đoạn: [docs/roadmap.md](docs/roadmap.md). Dữ liệu mô phỏng không
+chứng minh độ chính xác tại cửa hàng thật; giao diện không gắn nhãn này (quyết định cho đồ án demo), nên phải
+trình bày rõ khi bảo vệ.
 
 ## Cấu trúc
 
 | Đường dẫn | Vai trò |
 |---|---|
-| `service.py`, `forecast_core.py`, `features.py` | Service dự báo FastAPI (model v1) |
+| `service.py`, `forecast_core.py`, `features.py` | Service FastAPI: API v1 (model v1 cũ) và router v2 |
+| `abcml/serving/` | API v2: schema, bộ dự báo (backtest từng SKU, fallback, độ tin cậy, giải thích) và router |
 | `synthetic.py`, `research.py` | Generator và huấn luyện v1; backend dùng `synthetic.py` cho test tích hợp |
 | `abcml/vn_calendar.py` | Lịch Việt Nam (Tết, lễ, ngày đôi, Black Friday, ngày lương), chỉ dùng thư viện chuẩn |
 | `abcml/lunar_table.py` | Bảng ngày âm lịch 2018–2029, sinh bởi `tools/build_lunar_table.py` |
@@ -80,7 +82,7 @@ Kiểm tra tín hiệu với seed 42 (LightGBM mặc định, chưa tối ưu): 
 đổi ít nhất 25%, WAPE giảm từ 51,3% (`mean_28`) xuống 41,0%; ở cửa sổ ổn định là 42,5% xuống 40,9%. Bản bỏ đặc trưng
 tương lai không thắng được `mean_28`. Đây chỉ là kiểm tra đặc trưng, không phải đánh giá chất lượng.
 
-## Model v2 (chưa nối vào service)
+## Model v2 (đã nối vào service qua bản `deploy`)
 
 LightGBM toàn cục theo ngày (Poisson, offset baseline, ràng buộc đơn điệu theo mức giảm giá), huấn luyện trên 8 thế giới
 mô phỏng với `effect_scale` và cường độ khuyến mãi khác nhau, chọn và tune trên 2 thế giới validation, hiệu chuẩn khoảng
@@ -137,7 +139,7 @@ model có tỷ lệ đáp ứng cao hơn 4,7 điểm phần trăm ở cùng mứ
 hàng mạnh hơn trung bình huấn luyện, và SKU thưa không tốt hơn `mean_28`. Báo cáo đầy đủ: [docs/evaluation-report.md](docs/evaluation-report.md);
 model card: [docs/model-card.md](docs/model-card.md).
 
-## Chạy service (model v1)
+## Chạy service (v2 và v1)
 
 Cấu hình `FORECAST_RESEARCH_TOKEN` trong `abc-backend\.env` (chữ, số, gạch dưới hoặc gạch ngang), rồi:
 
@@ -145,10 +147,33 @@ Cấu hình `FORECAST_RESEARCH_TOKEN` trong `abc-backend\.env` (chữ, số, g�
 .\start-service.ps1
 ```
 
-Script dùng `artifacts\run-next-day-42` (hoặc `artifacts\run-42` nếu chưa có) và token trong `.env`.
-Backend cần `FORECAST_RESEARCH_URL=http://127.0.0.1:8001` và cùng token, chỉ chấp nhận loopback.
+Script nạp model v2 `artifacts\models\v2-deploy-synthetic-v3` qua `MODEL_V2_DIR` (bắt buộc) và, nếu có, model v1
+`artifacts\run-next-day-42` (hoặc `artifacts\run-42`) qua `MODEL_DIR`. Backend cần `FORECAST_RESEARCH_URL=http://127.0.0.1:8001`,
+cùng token, và `FORECAST_SERVICE_API=v2` (mặc định) hoặc `v1` để quay lại ngay. Chỉ chấp nhận loopback.
 
-- `GET /health` trả trạng thái sẵn sàng.
+Model triển khai huấn luyện lại bằng (khoảng 10 phút; chỉ dùng thế giới train, validation và calibration):
+
+```powershell
+.\.venv\Scripts\python.exe -m abcml.training deploy-train --out artifacts\models\v2-deploy-synthetic-v3
+.\.venv\Scripts\python.exe -m abcml.training serving-calibrate --out artifacts\models\v2-deploy-synthetic-v3   # ngưỡng độ tin cậy, kiểm tra fallback
+.\.venv\Scripts\python.exe tools\smoke_v2.py                                                                   # kiểm tra nhanh và đo độ trễ 200 SKU
+```
+
+Model triển khai thấy đúng như backend: 60 ngày lịch sử cộng tuổi thật của sản phẩm, không dùng `category_id`/`sector_id` và
+nhóm đặc trưng cùng kỳ năm trước. Kết quả thí nghiệm chọn cấu hình: mục 5 của [docs/roadmap.md](docs/roadmap.md).
+`serving.json` cạnh artifact (không có checksum) giữ ngưỡng độ tin cậy `confidence_cuts` và `gate_ratio` (tắt: backtest từng SKU không giúp ích).
+
+### API v2
+
+`GET /health` trả trạng thái v1 và v2. `POST /v2/forecasts:predict` cần header `X-Forecast-Token`; truyền `request_id`, `as_of`, tối đa 200
+`variants`, mỗi SKU gồm `variant_id`, `category?`, `age_days?`, `history` (liên tiếp tới `as_of`: `date`, `units_sold`, `stockout`,
+`discount?`, `store_open?`) và `plan` đúng 28 ngày từ `as_of + 1` (`date`, `discount`, `store_open`). `calibration.scale` (0,5–1,5)
+là hệ số mức theo cửa hàng. Kết quả mỗi SKU: `status` (`OK`, `INSUFFICIENT_DATA`, `INVALID_HISTORY`), `model` (`LIGHTGBM_V2` hoặc `MEAN_28`),
+`selection_reason`, `daily` 28 ngày, `totals`, `quantiles` (d7/d14/d28, P05–P95), `confidence`, `backtest`, `drivers` (khuyến mãi, sự kiện, nghỉ),
+`events`, `next_day_forecast`. Ngày dự báo ngoài 2019–2028 dùng `MEAN_28`.
+
+### API v1 (model cũ)
+
 - `POST /v1/forecasts:predict` cần header `X-Forecast-Token`; truyền `request_id`, `as_of` và tối đa
   200 `variants`, mỗi SKU gồm `variant_id` và `history` liên tiếp tới `as_of` với `date`, `units_sold`,
   `stockout` (true, false hoặc null).
@@ -158,7 +183,7 @@ Backend cần `FORECAST_RESEARCH_URL=http://127.0.0.1:8001` và cùng token, ch�
   chỉ chuyển khỏi `mean_28` khi WAPE tốt hơn hơn 10%. Mức tin cậy là phân loại theo backtest, không
   phải khoảng xác suất đã hiệu chuẩn.
 
-Huấn luyện lại model v1 (chỉ để tái tạo; sẽ được thay ở Giai đoạn 3):
+Huấn luyện lại model v1 (chỉ để tái tạo, đã được thay bằng v2):
 
 ```powershell
 .\.venv\Scripts\python.exe synthetic.py --out data\seed-42.json --seed 42 --skus 300 --days 365

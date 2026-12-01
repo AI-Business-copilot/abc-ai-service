@@ -1,0 +1,278 @@
+"""Forecast engine of the v2 API: model forecast, per-series backtest, fallback, confidence and explanations."""
+
+from dataclasses import dataclass
+from datetime import date, timedelta
+
+import numpy as np
+
+from abcml import vn_calendar
+from abcml.features import schema
+from abcml.features.compute import compute_features
+from abcml.features.history_baselines import history_rates
+from abcml.features.series import SeriesBatch, batch_from_payload, stack_batches
+from abcml.model.calibration import WINDOWS
+from abcml.model.predictor import Predictor
+
+MODEL_NAME = "LIGHTGBM_V2"
+FALLBACK_NAME = "MEAN_28"
+MAX_TRAINED_DISCOUNT = 0.5
+BACKTEST_STEP = 7
+MIN_HISTORY_DAYS = schema.MIN_HISTORY
+DRIVER_MIN_EFFECT = 0.03
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    backtest_windows: int = 4
+    gate_ratio: float | None = None  # fall back when model WAPE > ratio * mean_28 WAPE over enough windows
+    gate_min_windows: int = 3
+    min_clean_28: int = 7
+    min_clean_56: int = 14
+    confidence_cuts: tuple = (1.02, 1.75)  # relative P10-P90 width of the 14-day total (terciles on validation worlds)
+
+
+def _plan_row(day) -> dict:
+    return {"date": day.date, "discount": day.discount, "store_open": day.store_open}
+
+
+def _history_as_plan(day) -> dict:
+    return {"date": day.date, "discount": day.discount or 0.0, "store_open": True if day.store_open is None else day.store_open}
+
+
+def _clean(day) -> bool:
+    return day.stockout is False and day.store_open is not False
+
+
+def _metrics(actual: list, forecast: list) -> dict | None:
+    if not actual:
+        return None
+    actual, forecast = np.array(actual, dtype=float), np.array(forecast, dtype=float)
+    total = actual.sum()
+    error = np.abs(forecast - actual)
+    return {"wape": float(error.sum() / total) if total > 0 else None, "mae": float(error.mean()),
+            "bias": float((forecast - actual).sum() / total) if total > 0 else None}
+
+
+def events_in_window(origin: date, horizon: int = schema.HORIZON) -> list:
+    """Calendar events dated inside the forecast window, plus Tet when it starts within three weeks after it."""
+    found = []
+    for year in {origin.year, (origin + timedelta(days=horizon + 21)).year}:
+        if not vn_calendar.TABLE_FIRST_YEAR <= year <= vn_calendar.TABLE_LAST_YEAR:
+            continue
+        for name, day in vn_calendar.event_dates(year).items():
+            offset = (day - origin).days
+            if name == "tet_eve":
+                continue
+            if 0 <= offset < horizon or (name == "tet" and horizon <= offset <= horizon + 21):
+                found.append({"id": name, "date": day.isoformat(), "days_from_origin": offset})
+    return sorted(found, key=lambda item: item["days_from_origin"])
+
+
+class Engine:
+    def __init__(self, predictor: Predictor, config: EngineConfig = EngineConfig(), model_version: str = "v2"):
+        self.predictor = predictor
+        self.config = config
+        self.model_version = model_version
+
+    # ------------------------------------------------------------------ preparation
+    def _supported(self, as_of: date) -> bool:
+        origin, last = as_of + timedelta(days=1), as_of + timedelta(days=schema.HORIZON)
+        return vn_calendar.SUPPORTED_FIRST <= origin and last <= vn_calendar.SUPPORTED_LAST
+
+    def _prepare(self, variant, as_of: date, min_days: int) -> dict:
+        """Validate one variant; returns {"result": ...} when it cannot be forecast, else {"batch": ..., "warnings": ...}."""
+        history = variant.history
+        if not history:
+            return {"result": {"variant_id": variant.variant_id, "status": "INSUFFICIENT_DATA", "series_days": 0, "reason": "SHORT_HISTORY"}}
+        for step, day in enumerate(history):
+            if day.date != as_of - timedelta(days=len(history) - 1 - step):
+                return {"result": {"variant_id": variant.variant_id, "status": "INVALID_HISTORY",
+                                   "message": "history dates must be consecutive and end on as_of"}}
+        for step, day in enumerate(variant.plan):
+            if day.date != as_of + timedelta(days=1 + step):
+                return {"result": {"variant_id": variant.variant_id, "status": "INVALID_HISTORY",
+                                   "message": "plan dates must start the day after as_of"}}
+        if len(history) < max(MIN_HISTORY_DAYS, min_days):
+            return {"result": {"variant_id": variant.variant_id, "status": "INSUFFICIENT_DATA", "series_days": len(history), "reason": "SHORT_HISTORY"}}
+        recent = history[-28:]
+        if sum(_clean(day) for day in recent) < self.config.min_clean_28:
+            return {"result": {"variant_id": variant.variant_id, "status": "INSUFFICIENT_DATA", "series_days": len(history), "reason": "CENSORED_HISTORY"}}
+        warnings = []
+        plan = []
+        for day in variant.plan:
+            row = _plan_row(day)
+            if row["discount"] > MAX_TRAINED_DISCOUNT:
+                row["discount"] = MAX_TRAINED_DISCOUNT
+                if "PROMOTION_DEPTH_CLIPPED" not in warnings:
+                    warnings.append("PROMOTION_DEPTH_CLIPPED")
+            plan.append(row)
+        rows = [{"date": day.date, "units_sold": day.units_sold, "stockout": day.stockout, "discount": day.discount,
+                 "store_open": day.store_open} for day in history]
+        batch = batch_from_payload(as_of, variant.category, None, rows, plan, variant.age_days)
+        return {"batch": batch, "plan": plan, "warnings": warnings, "history": history, "variant": variant}
+
+    # ------------------------------------------------------------------ backtest
+    def _backtest(self, prepared: list, as_of: date) -> list:
+        """Per prepared variant: the model and mean_28 compared on up to four past 7-day windows."""
+        collected = [{"actual": [], "model": [], "baseline": []} for _ in prepared]
+        for step in range(1, self.config.backtest_windows + 1):
+            members = []
+            for index, item in enumerate(prepared):
+                history = item["history"]
+                cut = len(history) - BACKTEST_STEP * step
+                if cut < MIN_HISTORY_DAYS:
+                    continue
+                window = history[cut:cut + BACKTEST_STEP]
+                if not all(day.stockout is False for day in window):
+                    continue
+                future = [_history_as_plan(day) for day in history[cut:]] + item["plan"][:schema.HORIZON - (len(history) - cut)]
+                rows = [{"date": day.date, "units_sold": day.units_sold, "stockout": day.stockout, "discount": day.discount,
+                         "store_open": day.store_open} for day in history[:cut]]
+                batch = batch_from_payload(history[cut - 1].date, item["variant"].category, None, rows, future, item["variant"].age_days)
+                members.append((index, batch, sum(day.units_sold for day in window)))
+            if not members:
+                continue
+            stacked = stack_batches([batch for _, batch, _ in members])
+            features, base = compute_features(stacked)
+            head = features[:, :BACKTEST_STEP].reshape(len(members) * BACKTEST_STEP, -1)
+            rates = self.predictor.rates(head, np.repeat(base, BACKTEST_STEP)).reshape(len(members), BACKTEST_STEP)
+            daily = rates * stacked.future_open[:, :BACKTEST_STEP]
+            baseline = history_rates(stacked)["mean_28"]
+            for position, (index, _, actual) in enumerate(members):
+                collected[index]["actual"].append(actual)
+                collected[index]["model"].append(float(daily[position, :BACKTEST_STEP].sum()))
+                collected[index]["baseline"].append(float(baseline[position] * BACKTEST_STEP))
+        results = []
+        for item in collected:
+            results.append({"count": len(item["actual"]), "model": _metrics(item["actual"], item["model"]),
+                            "mean_28": _metrics(item["actual"], item["baseline"])})
+        return results
+
+    # ------------------------------------------------------------------ explanations
+    def _drivers(self, batch: SeriesBatch, features: np.ndarray, daily: np.ndarray) -> list:
+        """What moved each forecast: every factor is switched off in turn and the model is asked again.
+
+        Promotion is measured on the first 14 days (the replenishment horizon); events and closures on all 28.
+        """
+        skus, horizon = batch.skus, schema.HORIZON
+        _, baseline = compute_features(batch)
+        flat_baseline = np.repeat(baseline, horizon)
+
+        def counterfactual(matrix: np.ndarray, future_open: np.ndarray) -> np.ndarray:
+            rates = self.predictor.rates(matrix.reshape(skus * horizon, -1), flat_baseline)
+            return rates.reshape(skus, horizon) * future_open
+
+        names = {name: position for position, name in enumerate(schema.FEATURE_NAMES)}
+        no_events = features.copy()
+        for name in schema.EVENT_COLUMNS:
+            no_events[:, :, names[name]] = np.nan
+        no_events[:, :, names["is_public_holiday"]] = 0
+        without_events = counterfactual(no_events, batch.future_open)
+        promo_active = (batch.future_discount > 0).any(axis=1)
+        closed = ~batch.future_open.all(axis=1)
+        without_promo = without_open = None
+        if promo_active.any():
+            without_promo = self.predictor.daily(SeriesBatch(**{**batch.__dict__, "future_discount": np.zeros_like(batch.future_discount)}))[1]
+        if closed.any():
+            without_open = self.predictor.daily(SeriesBatch(**{**batch.__dict__, "future_open": np.ones_like(batch.future_open)}))[1]
+        results = []
+        for row in range(skus):
+            drivers = []
+            total14, total28 = daily[row, :14].sum(), daily[row].sum()
+            if promo_active[row] and without_promo[row, :14].sum() > 0:
+                effect = total14 / without_promo[row, :14].sum() - 1
+                drivers.append({"key": "promotion", "effect": float(effect), "max_discount": float(batch.future_discount[row].max()),
+                                "days_in_14": int((batch.future_discount[row, :14] > 0).sum())})
+            if without_events[row].sum() > 0:
+                effect = float(total28 / without_events[row].sum() - 1)
+                if abs(effect) >= DRIVER_MIN_EFFECT:
+                    drivers.append({"key": "events", "effect": effect})
+            if closed[row] and without_open[row].sum() > 0:
+                drivers.append({"key": "closure", "effect": float(total28 / without_open[row].sum() - 1)})
+            results.append(sorted(drivers, key=lambda item: -abs(item["effect"])))
+        return results
+
+    # ------------------------------------------------------------------ confidence
+    def _confidence(self, quantiles: dict | None, total14: float, backtest: dict) -> str | None:
+        if not quantiles:
+            return None
+        width = (quantiles["d14"]["p90"] - quantiles["d14"]["p10"]) / max(total14, 1e-9)
+        high, medium = self.config.confidence_cuts
+        level = "HIGH" if width <= high else "MEDIUM" if width <= medium else "LOW"
+        return level
+
+    # ------------------------------------------------------------------ main entry
+    def run(self, request) -> dict:
+        as_of = request.as_of
+        scale = request.calibration.scale if request.calibration else 1.0
+        supported = self._supported(as_of)
+        slots = [self._prepare(variant, as_of, request.min_series_days) for variant in request.variants]
+        prepared = [item for item in slots if "batch" in item]
+        results = {}
+        for item in slots:
+            if "result" in item:
+                results[item["result"]["variant_id"]] = item["result"]
+        if prepared:
+            stacked = stack_batches([item["batch"] for item in prepared])
+            backtests = self._backtest(prepared, as_of) if supported else [{"count": 0, "model": None, "mean_28": None}] * len(prepared)
+            if supported:
+                features, daily_model = self.predictor.daily(stacked)
+            else:
+                features, daily_model = None, np.zeros((stacked.skus, schema.HORIZON))
+            baseline = history_rates(stacked)["mean_28"]
+            daily_fallback = baseline[:, None] * stacked.future_open
+            clean56 = [sum(_clean(day) for day in item["history"][-56:]) for item in prepared]
+            reasons = []
+            for index, item in enumerate(prepared):
+                reason = "MODEL"
+                bt = backtests[index]
+                if not supported:
+                    reason = "CALENDAR_UNSUPPORTED"
+                elif clean56[index] < self.config.min_clean_56:
+                    reason = "FEW_CLEAN_DAYS"
+                elif (self.config.gate_ratio is not None and bt["count"] >= self.config.gate_min_windows
+                      and bt["model"] and bt["mean_28"] and bt["model"]["wape"] is not None and bt["mean_28"]["wape"]
+                      and bt["model"]["wape"] > self.config.gate_ratio * bt["mean_28"]["wape"]):
+                    reason = "BACKTEST_WORSE"
+                reasons.append(reason)
+            use_model = np.array([reason == "MODEL" for reason in reasons])
+            chosen = np.where(use_model[:, None], daily_model, daily_fallback)
+            summaries = self.predictor.summarize(chosen, stacked)
+            # The level correction only applies to model forecasts.
+            if scale != 1.0 and use_model.any():
+                scaled = self.predictor.summarize(daily_model, stacked, scale)
+                summaries = [scaled[i] if use_model[i] else summaries[i] for i in range(len(prepared))]
+            drivers = [[] for _ in prepared]
+            if supported and use_model.any():
+                drivers = self._drivers(stacked, features, daily_model)
+            for index, item in enumerate(prepared):
+                variant, history, summary, bt = item["variant"], item["history"], summaries[index], backtests[index]
+                daily = summary["daily"]
+                warnings = list(item["warnings"])
+                if reasons[index] != "MODEL" and summary.get("quantiles"):
+                    warnings.append("FALLBACK_INTERVALS_APPROXIMATE")
+                recent = history[-28:]
+                results[variant.variant_id] = {
+                    "variant_id": variant.variant_id, "status": "OK", "series_days": len(history),
+                    "model": MODEL_NAME if reasons[index] == "MODEL" else FALLBACK_NAME, "selection_reason": reasons[index],
+                    "daily": daily, "totals": summary["totals"], "segments": summary["segments"],
+                    "quantiles": summary.get("quantiles"), "daily_sigma": summary.get("daily_sigma", 0.0),
+                    "next_day_forecast": {"status": "OK", "policy": "next-day-v1", "totals": {
+                        "d7": float(sum(daily[1:8])), "d14": float(sum(daily[1:15])),
+                        "d28": float(sum(daily[1:28]) + daily[27])}},
+                    "confidence": self._confidence(summary.get("quantiles"), summary["totals"]["d14"], bt),
+                    "backtest": bt,
+                    "comparison": [
+                        {"model": FALLBACK_NAME, "totals": {f"d{w}": float(baseline[index] * w) for w in WINDOWS},
+                         "count": bt["count"], **(bt["mean_28"] or {"mae": None, "wape": None, "bias": None})},
+                        {"model": MODEL_NAME, "totals": {f"d{w}": float(sum(daily_model[index, :w]) * (scale if reasons[index] == "MODEL" else 1)) for w in WINDOWS},
+                         "count": bt["count"], **(bt["model"] or {"mae": None, "wape": None, "bias": None})}],
+                    "drivers": drivers[index] if reasons[index] == "MODEL" else [], "events": events_in_window(as_of + timedelta(days=1)),
+                    "active_share": sum(day.units_sold > 0 for day in recent) / len(recent),
+                    "stockout_share": sum(day.stockout is True for day in recent) / len(recent),
+                    "calibration_scale": scale if reasons[index] == "MODEL" else 1.0,
+                    "warnings": warnings,
+                }
+        return {"request_id": request.request_id, "as_of": as_of.isoformat(), "api_version": "v2",
+                "model_version": self.model_version, "dataset_kind": self.predictor.metadata.get("dataset_kind", "synthetic-v3"),
+                "feature_schema": schema.schema_hash(), "results": [results[v.variant_id] for v in request.variants]}

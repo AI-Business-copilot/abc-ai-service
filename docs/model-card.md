@@ -71,10 +71,22 @@ dự báo mô tả **số bán quan sát của cửa sổ không hết hàng**, 
 - Trả về baseline `mean_28` (ghi rõ) khi lịch sử dưới 28 ngày, ít hơn 7 ngày có cờ hết hàng xác nhận hoặc cờ hết hàng chưa biết.
 - Hiệu chuẩn lại khoảng dự báo và mức dự báo bằng backtest của chính cửa hàng ngay khi có đủ dữ liệu (bảng hiệu chuẩn được lưu
   tách riêng trong artifact để thay thế).
-- Luôn gắn nhãn "huấn luyện trên dữ liệu mô phỏng" cho kết quả và để chủ cửa hàng duyệt đơn nhập.
+- Luôn ghi nhận "huấn luyện trên dữ liệu mô phỏng" trong tài liệu kỹ thuật, model card và `metadata.dataset_kind` của kết quả (giao diện sản phẩm demo không hiển thị nhãn này theo quyết định của chủ đồ án; phải nêu khi bảo vệ) và để chủ cửa hàng duyệt đơn nhập.
 - Theo dõi sai số thực so với dự báo và so sánh với `mean_28` theo từng nhóm hàng; nếu model không tốt hơn thì tự động quay về baseline.
 
-## 8. Tái lập
+## 8. Bản triển khai (`v2-deploy-synthetic-v3`)
+
+Ứng dụng chạy bản `deploy` của cùng cấu hình V4 (không phải "model A" ở trên): huấn luyện với đúng những gì backend thấy.
+
+- **Lịch sử cắt 60 ngày** (`SALES_WINDOW_DAYS`), tuổi sản phẩm (`days_listed`) vẫn là tuổi thật. Thí nghiệm trên validation và stress: cắt 60, 120 hay 400 ngày chênh nhau dưới 0,2 điểm phần trăm lợi ích.
+- **Bỏ `category_id`, `sector_id` và nhóm cùng kỳ năm trước:** cây danh mục thật khác tên nhóm mô phỏng; mất khoảng 1,3 điểm lợi ích so với đặc trưng đầy đủ (chủ yếu do danh mục).
+- Lợi ích ở cửa sổ dịch chuyển 7 ngày trên validation: 23,3% so với `mean_28`; nghiệm thu một lần qua API trên thế giới integration: 24,4% (danh nghĩa), phủ P10–P90 80,6%, tỷ lệ đáp ứng +4,6 điểm; **SKU bán dưới 0,5 đơn vị/ngày không tốt hơn `mean_28`** (WAPE 82,6% so với 78,8%; một phần do cách chọn nhóm theo chính `mean_28`) — chi tiết mục 5.12 của roadmap.
+- **Fallback về `mean_28`:** dưới 28 ngày lịch sử, dưới 7 ngày sạch trong 28 ngày gần nhất, dưới 14 ngày sạch trong 56 ngày, hoặc lịch ngoài 2019–2028. Ngưỡng "model kém hơn `mean_28` ở backtest riêng SKU" đã được thử (1,0 đến 2,0 lần) và **không giúp ích**, nên bị tắt.
+- **Độ tin cậy** HIGH/MEDIUM/LOW theo độ rộng tương đối P10–P90 của tổng 14 ngày (tercile trên validation); WAPE 14 ngày thực tế 26% / 45% / 110% trên cả validation và stress.
+- **Giải thích:** hiệu ứng khuyến mãi, sự kiện/lễ và ngày nghỉ tính bằng phản thực (chạy lại mô hình khi tắt từng yếu tố); không dùng SHAP vì chậm (~30 giây cho 200 SKU).
+- **Ràng buộc:** mức giảm giá trên 0,5 nằm ngoài miền huấn luyện nên bị kẹp kèm cảnh báo; khuyến mãi theo giá trị đơn hàng tối thiểu hoặc số tiền cố định áp dụng cho cả giỏ chỉ được xấp xỉ; lịch ngày lễ chỉ đến hết 2028; ngày nghỉ của cửa hàng phải do chủ cửa hàng khai báo.
+
+## 9. Tái lập
 
 Mã, seed và vai trò của từng thế giới nằm trong `abcml/training/worlds.py`; lệnh chạy lại từng giai đoạn ở [../README.md](../README.md).
 LightGBM chỉ tất định khi cùng phiên bản và cùng số luồng. Không có dữ liệu cá nhân trong bất kỳ bước nào.

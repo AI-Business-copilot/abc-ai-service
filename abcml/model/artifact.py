@@ -21,8 +21,8 @@ def _digest(path: Path) -> str:
 
 
 def save(out: Path, booster: lgb.Booster, calibration: Calibration, *, variant: str, offset: bool,
-         params: dict, extra: dict | None = None) -> None:
-    """Write a new artifact directory; refuses to overwrite."""
+         params: dict, extra: dict | None = None, columns: list | None = None) -> None:
+    """Write a new artifact directory; refuses to overwrite. `columns` are schema indices of a feature subset."""
     out.mkdir(parents=True, exist_ok=False)
     booster.save_model(str(out / "model.txt"))
     (out / "calibration.json").write_text(json.dumps(calibration.to_json()), encoding="utf-8")
@@ -32,6 +32,7 @@ def save(out: Path, booster: lgb.Booster, calibration: Calibration, *, variant: 
         "schema_version": schema.SCHEMA_VERSION,
         "schema_hash": schema.schema_hash(),
         "feature_names": list(schema.FEATURE_NAMES),
+        "feature_subset": None if columns is None else [schema.FEATURE_NAMES[index] for index in columns],
         "categorical_features": list(schema.CATEGORICAL_FEATURES),
         "horizon": schema.HORIZON,
         "variant": variant,
@@ -56,4 +57,13 @@ def load(directory: Path) -> Predictor:
             raise ValueError(f"model checksum mismatch: {name}")
     booster = lgb.Booster(model_file=str(directory / "model.txt"))
     calibration = Calibration.from_json(json.loads((directory / "calibration.json").read_text(encoding="utf-8")))
-    return Predictor(booster, offset=metadata["offset"], calibration=calibration, metadata=metadata)
+    subset = metadata.get("feature_subset")
+    columns = None
+    if subset is not None:
+        unknown = set(subset) - set(schema.FEATURE_NAMES)
+        if unknown:
+            raise ValueError(f"model uses unknown features: {sorted(unknown)}")
+        columns = [index for index, name in enumerate(schema.FEATURE_NAMES) if name in set(subset)]
+        if booster.feature_name() != [schema.FEATURE_NAMES[index] for index in columns]:
+            raise ValueError("model feature order does not match its metadata")
+    return Predictor(booster, offset=metadata["offset"], calibration=calibration, metadata=metadata, columns=columns)

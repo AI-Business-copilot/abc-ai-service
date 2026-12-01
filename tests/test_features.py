@@ -168,6 +168,30 @@ class DatasetFeatureTests(unittest.TestCase):
         self.assertFalse(np.allclose(features[:, 0, schema.FEATURE_NAMES.index("mean_7")],
                                      reference[:, 0, schema.FEATURE_NAMES.index("mean_7")]))
 
+    def test_history_cap_hides_old_days_but_keeps_the_true_age(self):
+        origin, skus = 460, np.arange(self.ds.shape[0])
+        full = builder.DatasetView(self.ds).batch(skus, origin)
+        capped = builder.DatasetView(self.ds, 60).batch(skus, origin)
+        np.testing.assert_array_equal(capped.days_listed, full.days_listed)
+        self.assertFalse(capped.listed[:, :schema.HISTORY_DAYS - 60].any())
+        np.testing.assert_array_equal(capped.units[:, -60:], full.units[:, -60:])
+        reference, _ = ft.compute_features(capped)
+        older = self.copy_dataset()
+        older.arrays["units_sold"][:, :origin - 60] += 5
+        changed, _ = ft.compute_features(builder.DatasetView(older, 60).batch(skus, origin))
+        np.testing.assert_array_equal(changed, reference)
+        with self.assertRaises(ValueError):
+            builder.DatasetView(self.ds, 10)
+
+    def test_frames_built_with_a_history_cap_differ_from_full_history(self):
+        full = ft.build(self.ds, 0, stride=14, seed=3)
+        capped = ft.build(self.ds, 0, stride=14, seed=3, history_cap=60)
+        self.assertEqual(capped.config["history_cap"], 60)
+        self.assertEqual(len(capped), len(full))
+        name = schema.FEATURE_NAMES.index("lag364_level")
+        self.assertTrue(np.isnan(capped.X[:, name]).all())
+        self.assertFalse(np.isnan(full.X[:, name]).all())
+
     def test_service_payload_path_matches_training_path(self):
         ds, view = self.ds, builder.DatasetView(self.ds)
         dates = [date.fromisoformat(str(value)) for value in ds["dates"]]
