@@ -52,9 +52,13 @@ def _shift(known_past: np.ndarray, clean_past: np.ndarray, known_future: np.ndar
     return np.abs(np.log(np.maximum(future, 1e-9) / np.maximum(past, 1e-9)))
 
 
-def window_shift(ds: SimDataset, sku: np.ndarray, origin: np.ndarray, horizon: int = 7, history: int = 28) -> np.ndarray:
-    """Shift of each (sku, origin) window; used to group evaluation windows into stable and shifted."""
-    known, clean = known_factors(ds), ~ds["stockout"] & ds["listed"]
+def window_shift(ds: SimDataset, sku: np.ndarray, origin: np.ndarray, horizon: int = 7, history: int = 28,
+                 cache: tuple | None = None) -> np.ndarray:
+    """Shift of each (sku, origin) window; used to group evaluation windows into stable and shifted.
+
+    `cache` is the optional pair (known_factors(ds), clean mask) to avoid recomputing it for every call.
+    """
+    known, clean = cache if cache is not None else (known_factors(ds), ~ds["stockout"] & ds["listed"])
     rows = np.asarray(sku)[:, None]
     past = np.asarray(origin)[:, None] + np.arange(-history, 0)[None, :]
     future = np.asarray(origin)[:, None] + np.arange(horizon)[None, :]

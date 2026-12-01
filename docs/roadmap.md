@@ -22,7 +22,7 @@ tương lai đã biết (known-future covariates) để học được cấu tr�
 | 0 | Dọn dẹp, chuyển nghiên cứu hướng cũ vào `legacy/` (đã xong) | Test core vẫn qua, service/backend không đổi |
 | 1 | Lịch Việt Nam + simulator v3 (khuyến mãi, lễ, Tết, vòng đời, hết hàng) (đã xong) | Test qua; kiểm tra headroom: biết yếu tố tương lai giảm rõ sai số trong cửa sổ sự kiện |
 | 2 | Đặc trưng (quá khứ + tương lai đã biết) và bộ dựng cửa sổ huấn luyện (đã xong) | Test chống rò rỉ: đặc trưng chỉ dùng thông tin có tại thời điểm dự báo |
-| 3 | Huấn luyện LightGBM toàn cục theo ngày trên nhiều thế giới mô phỏng; so sánh biến thể; tune bằng Optuna trên thế giới chưa thấy; khoảng dự báo hiệu chuẩn P10/P50/P90 theo cửa sổ 7/14/28 ngày; giải thích (SHAP, đường hiệu ứng); artifact v2 và `Predictor` | Artifact có checksum và hash lược đồ; test khớp huấn luyện/payload; độ phủ khoảng ≈ 80% |
+| 3 | Huấn luyện LightGBM toàn cục theo ngày trên nhiều thế giới mô phỏng; so sánh biến thể; tune bằng Optuna trên thế giới chưa thấy; khoảng dự báo hiệu chuẩn P10/P50/P90 theo cửa sổ 7/14/28 ngày; giải thích (SHAP, đường hiệu ứng); artifact v2 và `Predictor` (đã xong, còn lệch đỉnh Tết, xem 3.12) | Artifact có checksum và hash lược đồ; test khớp huấn luyện/payload; độ phủ ≈ 80% |
 | 4 | Đánh giá: cửa sổ thường / khuyến mãi / lễ / quanh Tết; test lệch giả định (đổi hệ số ±30%); ablation đặc trưng; so với baseline lịch thống kê | Báo cáo + biểu đồ, kết luận trung thực |
 | 5 | Tích hợp service và backend: payload thêm khuyến mãi và lịch; bỏ ràng buộc `dataset_kind`; fallback về baseline khi model thua backtest | Test tích hợp, tài liệu |
 | 4b (tùy chọn) | Chạy cùng pipeline trên dữ liệu có khuyến mãi thật công khai (Favorita, IVin) để chứng minh phương pháp | Báo cáo riêng, không dùng để tuyên bố độ chính xác tại VN |
@@ -356,3 +356,60 @@ Trên thế giới validation (năm 2025), với model cuối cùng:
   hàng khi có dữ liệu; artifact lưu bảng hiệu chuẩn tách riêng để thay được.
 - **Nhãn bị cắt ngọn:** hiệu chuẩn chỉ dùng cửa sổ không hết hàng, nên khoảng có thể hẹp hơn thực tế ở SKU hay hết hàng.
 - **Tái lập:** LightGBM chỉ tất định khi cùng phiên bản, cùng số luồng; ghi lại trong metadata.
+
+### 3.12 Kết quả triển khai
+
+Đã hoàn thành: `abcml/training/` (vai trò thế giới, dữ liệu, huấn luyện, tune, đánh giá, giải thích, pipeline và CLI),
+`abcml/model/` (artifact, `Predictor`, hiệu chuẩn khoảng dự báo) và 13 test mới (tổng 70 test). Artifact nằm ở
+`artifacts\models\v2-v4-synthetic-v3` (tải lại cho dự báo giống hệt từng bit); báo cáo, biểu đồ và số liệu từng lượt tune
+nằm ở `artifacts\training\main`. Cả 12 thế giới train, validation và calibration đều đạt kiểm tra headroom của Giai đoạn 1.
+
+**Quy trình đã chạy** (`python -m abcml.training worlds | compare | tune | train | calibrate | explain | package`):
+
+1. *So sánh biến thể* (tham số cố định, 3,30 triệu dòng train, 1,00 triệu dòng validation). Poisson deviance trung bình
+   theo ngày: V1 0,8690, V2 0,8685, V3 0,8684, V4 0,8684; bản "chỉ baseline" là 0,9551. Bốn biến thể gần như hòa, nên
+   offset baseline, Tweedie và ràng buộc đơn điệu không thay đổi chất lượng đáng kể. Hai biến thể tốt nhất (V3, V4) vào bước tune.
+2. *Tune* Optuna 40 lượt cho mỗi biến thể (khoảng 45 phút). Giá trị tốt nhất 0,51745 (V3) và 0,51801 (V4) so với
+   0,51811 và 0,51856 ở lượt đầu: không gian siêu tham số rất phẳng, tune chỉ cải thiện khoảng 0,1%.
+3. *Huấn luyện cuối* (`learning_rate` 0,03): V3 deviance 0,86762 (2.936 vòng), V4 0,86809 (3.000 vòng, chạm trần số vòng).
+   Chênh lệch 0,05% nhỏ hơn ngưỡng hòa 0,2% nên theo quy tắc đã đặt trước, **chọn V4** (Poisson, offset baseline, ràng buộc
+   đơn điệu theo mức giảm giá).
+
+**Sai số WAPE trên số bán quan sát của thế giới validation (2025), cửa sổ không hết hàng:**
+
+| Cửa sổ | Nhóm | Số cửa sổ | `mean_28` | Chỉ baseline | Model | Giảm so với `mean_28` |
+|---|---|---|---|---|---|---|
+| 7 ngày | ổn định | 12.616 | 41,6% | 42,1% | 39,9% | 4% |
+| 7 ngày | dịch chuyển ≥ 25% | 10.252 | 57,3% | 50,6% | 41,0% | 28% |
+| 14 ngày | dịch chuyển | 8.390 | 50,9% | 41,6% | 34,3% | 33% |
+| 28 ngày | dịch chuyển | 5.663 | 52,9% | 38,4% | 31,2% | 41% |
+
+Model có sai số dương nhỏ (3–13%) trên các cửa sổ không hết hàng. Đây chủ yếu là hiệu ứng chọn mẫu: cửa sổ không bị
+hết hàng là các cửa sổ nhu cầu thấp hơn, nên số bán quan sát thấp hơn mức nhu cầu mà model dự báo.
+
+**Khoảng dự báo.** Hiệu chuẩn trên thế giới 211–212, kiểm tra trên thế giới validation (không dùng khi hiệu chuẩn): độ phủ
+P10–P90 trên cửa sổ có dự báo ≥ 3 đơn vị là 80,2% / 79,6% / 80,0% (7 / 14 / 28 ngày) và P05–P95 là 90,3% / 89,7% / 89,5%,
+đồng đều giữa cửa sổ thường, có sự kiện, ổn định và dịch chuyển (lệch dưới 3 điểm phần trăm). Tính cả cửa sổ nhu cầu thấp
+(phần lớn là số 0) thì độ phủ là 84,8% / 83,1% / 82,4% vì khoảng đóng luôn phủ khối lượng tại 0. Hai sửa lỗi trong
+quá trình làm: (1) phân vị theo khoảng của dự báo là phân phối hỗn hợp nên rộng thừa, đã chuyển sang phân vị của tỷ lệ
+`y / ŷ`; (2) cộng nhiễu đều ±0,5 vào số đếm trước khi lấy phân vị.
+
+**Giải thích.** Trung bình |SHAP| theo nhóm: mức bán lịch sử 44,8%, khuyến mãi tương lai 14,1%, lịch 13,1%, khuyến mãi lịch sử
+8,2%, cùng kỳ năm trước 7,0%, nhóm hàng và niêm yết 5,5%, độ lệch sự kiện 5,2%. So với nhu cầu kỳ vọng thật của simulator theo
+khoảng, tương quan của đường hiệu ứng là 0,998 (mức giảm giá), 0,998 (thứ trong tuần), 0,997 (Noel) và 0,961 (Tết).
+
+**Tiêu chí hoàn thành 3.9:**
+
+| Tiêu chí | Kết quả |
+|---|---|
+| 1. WAPE 7 ngày ở nhóm dịch chuyển thấp hơn `mean_28` ít nhất 15%; nhóm ổn định không tệ hơn quá 2%; deviance tốt hơn "chỉ baseline" | Đạt: giảm 28% và 4%; deviance 0,868 so với 0,955 |
+| 2. Độ phủ P10–P90 trong 78–82% | Đạt trên cửa sổ ≥ 3 đơn vị (79,6–80,2%); toàn bộ cửa sổ 82–85% do nhu cầu thấp, đã giải thích ở trên |
+| 3. Đường hiệu ứng: tương quan ≥ 0,9 và lệch dưới 10% | Tương quan đạt cho cả bốn đường; độ lệch tối đa là 6% (thứ), 8% (Noel), 15% (giảm giá) và **25% (Tết)**: chưa đạt |
+| 4. Artifact qua test, `Predictor` khớp đường huấn luyện | Đạt; suy luận 200 SKU × 28 ngày mất 0,33 giây |
+| 5. Báo cáo ghi biến thể được chọn, kết quả so sánh, lượt tune, thời gian | Đạt (khoảng 45 phút tune, 25 phút huấn luyện cuối) |
+
+**Vấn đề đã biết, chuyển sang Giai đoạn 4:** model đánh giá thấp nhu cầu quanh sự kiện lớn, nặng nhất là 15 ngày trước
+Tết (mô hình đạt 75–81% mức thật) và nhẹ hơn ở mọi nhóm (khoảng 5% thấp hơn). Nguyên nhân là nhãn chỉ lấy ngày không hết
+hàng, nên những ngày nhu cầu cao nhất, cũng là ngày hết hàng, bị loại khỏi huấn luyện. Điều này ảnh hưởng đúng lúc cần
+nhập hàng nhiều nhất. Giai đoạn 4 cần thử huấn luyện có xét kiểm duyệt (ví dụ giữ ngày hết hàng như cận dưới của nhu cầu,
+hoặc điều chỉnh trọng số), cùng với việc đo trên thế giới test khóa và các thế giới lệch giả định.

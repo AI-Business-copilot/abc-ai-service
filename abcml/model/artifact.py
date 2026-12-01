@@ -1,0 +1,59 @@
+"""On-disk model artifact with checksums and a feature-schema guard."""
+
+import hashlib
+import json
+from pathlib import Path
+
+import lightgbm as lgb
+import numpy as np
+
+from abcml.features import schema
+from abcml.model.calibration import Calibration
+from abcml.model.predictor import Predictor
+
+ARTIFACT_VERSION = "forecast-model-v2"
+DATASET_KIND = "synthetic-v3"
+FILES = ("model.txt", "calibration.json")
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def save(out: Path, booster: lgb.Booster, calibration: Calibration, *, variant: str, offset: bool,
+         params: dict, extra: dict | None = None) -> None:
+    """Write a new artifact directory; refuses to overwrite."""
+    out.mkdir(parents=True, exist_ok=False)
+    booster.save_model(str(out / "model.txt"))
+    (out / "calibration.json").write_text(json.dumps(calibration.to_json()), encoding="utf-8")
+    metadata = {
+        "artifact_version": ARTIFACT_VERSION,
+        "dataset_kind": DATASET_KIND,
+        "schema_version": schema.SCHEMA_VERSION,
+        "schema_hash": schema.schema_hash(),
+        "feature_names": list(schema.FEATURE_NAMES),
+        "categorical_features": list(schema.CATEGORICAL_FEATURES),
+        "horizon": schema.HORIZON,
+        "variant": variant,
+        "offset": offset,
+        "params": params,
+        "lightgbm_version": lgb.__version__,
+        "numpy_version": np.__version__,
+        "checksums": {name: _digest(out / name) for name in FILES},
+        "extra": extra or {},
+    }
+    (out / "metadata.json").write_text(json.dumps(metadata, indent=2, default=str), encoding="utf-8")
+
+
+def load(directory: Path) -> Predictor:
+    metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+    if metadata["artifact_version"] != ARTIFACT_VERSION:
+        raise ValueError("unsupported artifact version")
+    if metadata["schema_hash"] != schema.schema_hash() or metadata["feature_names"] != list(schema.FEATURE_NAMES):
+        raise ValueError("model feature schema does not match this code version")
+    for name in FILES:
+        if _digest(directory / name) != metadata["checksums"][name]:
+            raise ValueError(f"model checksum mismatch: {name}")
+    booster = lgb.Booster(model_file=str(directory / "model.txt"))
+    calibration = Calibration.from_json(json.loads((directory / "calibration.json").read_text(encoding="utf-8")))
+    return Predictor(booster, offset=metadata["offset"], calibration=calibration, metadata=metadata)

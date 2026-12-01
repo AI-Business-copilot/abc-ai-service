@@ -19,6 +19,8 @@ tại cửa hàng thật.
 | `abcml/lunar_table.py` | Bảng ngày âm lịch 2018–2029, sinh bởi `tools/build_lunar_table.py` |
 | `abcml/simulator/` | Simulator v3: nhu cầu có cấu trúc, khuyến mãi, hết hàng; xem bên dưới |
 | `abcml/features/` | Đặc trưng v1 (74 cột: lịch sử + tương lai đã biết), bộ dựng bảng, chia tập; xem bên dưới |
+| `abcml/training/` | Huấn luyện model v2: vai trò thế giới, so sánh biến thể, tune Optuna, hiệu chuẩn, giải thích, CLI |
+| `abcml/model/` | Runtime model v2: artifact có checksum, `Predictor`, khoảng dự báo hiệu chuẩn (chỉ cần numpy và lightgbm) |
 | `tools/` | `build_lunar_table.py` (bảng âm lịch), `signal_check.py` (kiểm tra tín hiệu đặc trưng) |
 | `tests/` | Test cho các thành phần trên |
 | `legacy/` | Nghiên cứu hướng cũ (H&M, REES46, Favorita, sparse, audit...), chỉ lưu trữ, không bảo trì |
@@ -77,6 +79,38 @@ validation 2025, test 2026, 20% sản phẩm theo hash giữ riêng làm "SKU ch
 Kiểm tra tín hiệu với seed 42 (LightGBM mặc định, chưa tối ưu): ở cửa sổ 7 ngày của 2025 mà yếu tố biết trước thay
 đổi ít nhất 25%, WAPE giảm từ 51,3% (`mean_28`) xuống 41,0%; ở cửa sổ ổn định là 42,5% xuống 40,9%. Bản bỏ đặc trưng
 tương lai không thắng được `mean_28`. Đây chỉ là kiểm tra đặc trưng, không phải đánh giá chất lượng.
+
+## Model v2 (chưa nối vào service)
+
+LightGBM toàn cục theo ngày (Poisson, offset baseline, ràng buộc đơn điệu theo mức giảm giá), huấn luyện trên 8 thế giới
+mô phỏng với `effect_scale` và cường độ khuyến mãi khác nhau, chọn và tune trên 2 thế giới validation, hiệu chuẩn khoảng
+dự báo trên 2 thế giới riêng. Mỗi seed có vai trò cố định trong `abcml/training/worlds.py` (6 thế giới test bị khóa đến
+Giai đoạn 4; nạp sai vai trò sẽ báo lỗi). Quy trình và số liệu đầy đủ: mục 3.12 của [docs/roadmap.md](docs/roadmap.md).
+
+```powershell
+foreach ($stage in 'worlds','compare','tune','train','calibrate','explain') {
+    .\.venv\Scripts\python.exe -m abcml.training $stage --run artifacts\training\main
+}
+.\.venv\Scripts\python.exe -m abcml.training package --run artifacts\training\main --out artifacts\models\v2-v4-synthetic-v3
+```
+
+Mỗi giai đoạn ghi file mới vào `--run` và không ghi đè (tune mất khoảng 45 phút, huấn luyện cuối khoảng 25 phút).
+Dự báo từ artifact:
+
+```python
+from pathlib import Path
+from abcml import model, features
+
+predictor = model.load(Path("artifacts/models/v2-v4-synthetic-v3"))
+batch = features.batch_from_payload(as_of, category, sector, history_rows, plan_rows)  # plan: 28 ngày kế hoạch
+result = predictor.forecast(batch)[0]  # daily, totals d7/d14/d28, segments, quantiles p05..p95, daily_sigma
+```
+
+Kết quả trên thế giới validation (2025, số bán quan sát, cửa sổ không hết hàng): ở cửa sổ yếu tố biết trước dịch chuyển
+ít nhất 25%, WAPE giảm 28% (7 ngày), 33% (14 ngày), 41% (28 ngày) so với `mean_28`; ở cửa sổ ổn định giảm 4%. Khoảng dự báo
+P10–P90 phủ 80% trên cửa sổ có dự báo từ 3 đơn vị. Mô hình đánh giá thấp nhu cầu quanh sự kiện lớn, nặng nhất trước Tết
+(đạt 75–81% mức thật) vì ngày hết hàng bị loại khỏi nhãn; sẽ xử lý ở Giai đoạn 4. Tất cả số liệu là trên dữ liệu mô phỏng,
+không chứng minh độ chính xác tại cửa hàng thật.
 
 ## Chạy service (model v1)
 

@@ -11,9 +11,12 @@ import numpy as np
 from abcml.features import schema
 from abcml.features.compute import compute_features
 from abcml.features.series import SeriesBatch, category_ids
+from abcml.simulator import diagnostics
 from abcml.simulator.dataset import SimDataset
 
 DAY_ORIGIN = np.datetime64("1970-01-01")
+EVAL_WINDOWS = (7, 14, 28)
+EVAL_SHIFTS = tuple(f"oracle_shift_{window}" for window in EVAL_WINDOWS)
 
 
 class DatasetView:
@@ -116,8 +119,10 @@ def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
     product_codes = np.unique(ds["product_id"], return_inverse=True)[1]
     chunks = {name: [] for name in ("X", "y", "valid", "baseline", "world_id", "sku_index", "product_index",
                                     "origin_index", "origin_day", "horizon_step", "target_stockout",
-                                    "target_open", "target_listed", "oracle_rate", "oracle_latent_demand")}
+                                    "target_open", "target_listed", "oracle_rate", "oracle_latent_demand",
+                                    *EVAL_SHIFTS)}
     steps = np.arange(horizon)
+    shift_cache = (diagnostics.known_factors(ds), ~ds["stockout"] & ds["listed"])
     for origin in sorted(by_origin):
         sku = np.array(by_origin[origin])
         sku = sku[view.listed_before(origin)[sku] >= schema.MIN_HISTORY]
@@ -144,10 +149,13 @@ def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
         chunks["target_listed"].append(listed.reshape(count))
         chunks["oracle_rate"].append(ds["oracle_rate"][sku][:, target].reshape(count))
         chunks["oracle_latent_demand"].append(ds["oracle_latent_demand"][sku][:, target].reshape(count))
+        for window in EVAL_WINDOWS:
+            shift = diagnostics.window_shift(ds, sku, np.full(len(sku), origin), horizon=window, cache=shift_cache)
+            chunks[f"oracle_shift_{window}"].append(np.repeat(shift, horizon).astype(np.float32))
     if not chunks["X"]:
         raise ValueError("no origins satisfy the requested range")
     joined = {name: np.concatenate(parts) for name, parts in chunks.items()}
-    eval_only = {name: joined.pop(name) for name in ("oracle_rate", "oracle_latent_demand")}
+    eval_only = {name: joined.pop(name) for name in ("oracle_rate", "oracle_latent_demand", *EVAL_SHIFTS)}
     config = {"world_id": world_id, "stride": stride, "seed": seed, "dataset_seed": ds.config.get("seed")}
     return FeatureFrame(schema.FEATURE_NAMES, joined.pop("X"), joined.pop("y"), joined.pop("valid"),
                         joined.pop("baseline"), joined, eval_only, config)
@@ -167,13 +175,13 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def save(frame: FeatureFrame, out: Path) -> None:
+def save(frame: FeatureFrame, out: Path, compress: bool = True) -> None:
     """Write a new directory; refuses to overwrite."""
     out.mkdir(parents=True, exist_ok=False)
     arrays = {"X": frame.X, "y": frame.y, "valid": frame.valid, "baseline": frame.baseline}
     arrays |= {f"meta_{key}": value for key, value in frame.meta.items()}
     arrays |= {f"eval_{key}": value for key, value in frame.eval_only.items()}
-    np.savez_compressed(out / "frame.npz", **arrays)
+    (np.savez_compressed if compress else np.savez)(out / "frame.npz", **arrays)
     manifest = {
         "schema_version": schema.SCHEMA_VERSION, "schema_hash": schema.schema_hash(), "names": list(frame.names),
         "rows": len(frame), "sha256": _digest(out / "frame.npz"), "config": frame.config,
