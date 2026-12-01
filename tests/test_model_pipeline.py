@@ -36,6 +36,19 @@ class WorldRoleTests(unittest.TestCase):
                 with self.assertRaises(worlds.WorldRoleError):
                     data.frame_for(root, seed, purpose)
 
+    def test_test_worlds_are_locked_outside_the_one_shot_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(worlds.WorldRoleError, "locked"):
+                worlds.load_world(root, 301, worlds.TEST)
+            with self.assertRaisesRegex(worlds.WorldRoleError, "locked"):
+                data.frame_for(root, 311, worlds.TEST)
+            with worlds.test_access():
+                with self.assertRaises(FileNotFoundError):  # unlocked: the role check passes, the data is absent
+                    worlds.load_world(root, 301, worlds.TEST)
+            with self.assertRaisesRegex(worlds.WorldRoleError, "locked"):
+                worlds.load_world(root, 301, worlds.TEST)
+
     def test_world_configs_are_deterministic_and_diverse(self):
         self.assertEqual(worlds.world_config(104), worlds.world_config(104))
         scales = {worlds.world_config(seed).effect_scale for seed in worlds.ROLE_SEEDS[worlds.TRAIN]}

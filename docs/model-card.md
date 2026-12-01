@@ -1,0 +1,80 @@
+# Model card: dự báo bán hàng theo ngày (artifact `v2-v4-synthetic-v3`, "model A")
+
+## 1. Tổng quan
+
+- **Loại model:** LightGBM toàn cục theo ngày (Poisson, offset log baseline, ràng buộc đơn điệu theo mức giảm giá),
+  dự báo số đơn vị bán mỗi ngày của từng SKU cho 28 ngày kế tiếp; tổng 7, 14 và 28 ngày cùng khoảng dự báo
+  P05–P95 được hiệu chuẩn theo cửa sổ.
+- **Đầu vào:** lịch sử bán theo ngày kèm cờ hết hàng (đúng, sai hoặc chưa biết), lịch mở cửa và mức giảm giá đã áp dụng; kế hoạch
+  28 ngày tới gồm mức giảm giá dự kiến và lịch mở cửa; nhóm hàng và ngành. Lịch lễ và Tết được tính nội bộ từ `abcml/vn_calendar.py`
+  (hỗ trợ ngày từ 2019-01-01 đến 2028-12-31).
+- **Đầu ra:** dự báo theo ngày, tổng d7/d14/d28, các đoạn 1–7, 8–14, 15–28, phân vị p05 đến p95 cho từng tổng, `daily_sigma`.
+- **Phiên bản:** lược đồ đặc trưng `features-v1` (74 cột), artifact `forecast-model-v2`, `dataset_kind: synthetic-v3`,
+  LightGBM 4.5.0. Artifact có checksum và hash lược đồ; tải sai phiên bản sẽ bị từ chối.
+
+## 2. Mục đích và phạm vi sử dụng
+
+Dự báo nhu cầu ngắn hạn cho cửa hàng bán lẻ thời trang và mỹ phẩm (có khuyến mãi, ngày lễ, Tết) để hỗ trợ gợi ý nhập hàng.
+Chủ cửa hàng vẫn duyệt đơn nhập. **Không dùng** để định giá, để dự báo quá 28 ngày, cho SKU có dưới 28 ngày lịch sử, hoặc để
+tuyên bố độ chính xác với cửa hàng thật khi chưa đo bằng dữ liệu của chính cửa hàng đó.
+
+## 3. Dữ liệu huấn luyện
+
+Không có dữ liệu POS thật phù hợp, nên model được huấn luyện hoàn toàn trên dữ liệu mô phỏng (`sim-v3`): 8 thế giới × 450 SKU ×
+2 năm, với hệ số Tết, lễ, khuyến mãi, mùa vụ, vòng đời và quy trình nhập hàng (gây hết hàng) do chúng tôi **đặt ra, chưa hiệu chuẩn
+với thị trường thật**. Model học lại các giả định này. Quy trình chọn model, tune và hiệu chuẩn chỉ dùng các thế giới validation và
+calibration; 6 thế giới test bị khóa và chỉ truy cập một lần.
+
+## 4. Hiệu năng trên thế giới test chưa từng dùng (4 thế giới danh nghĩa, cửa sổ không hết hàng)
+
+| Cửa sổ | Nhóm | `mean_28` | Quy tắc lịch | Model A | Giảm so với `mean_28` |
+|---|---|---|---|---|---|
+| 7 ngày | ổn định | 44,4% | 48,4% | 43,2% | 2,9% |
+| 7 ngày | dịch chuyển (yếu tố biết trước đổi ≥ 25%) | 54,6% | 50,2% | 43,0% | 21,3% |
+| 14 ngày | dịch chuyển | 48,6% | 43,9% | 35,2% | 27,6% |
+| 28 ngày | dịch chuyển | 46,6% | 41,5% | 30,5% | 34,6% |
+
+(WAPE.) Trên cùng mẫu, model v1 đang chạy có WAPE 7 ngày 52,4% so với 43,5% của model A. Trên thế giới lệch giả định (hệ số sự kiện
+và khuyến mãi nhân 0,7 hoặc 1,3), lợi ích ở cửa sổ dịch chuyển vẫn là 17,3% và 29,4%. Trong mô phỏng nhập hàng (review 7 ngày, lead
+time 7 ngày), dùng phân vị P90 của tổng 14 ngày cho tỷ lệ đáp ứng cao hơn khoảng 4,7 điểm phần trăm so với `mean_28 + z·σ` ở cùng mức
+tồn trung bình. Chi tiết, kể cả theo ngữ cảnh và nhóm SKU: [evaluation-report.md](evaluation-report.md).
+
+## 5. Khoảng dự báo
+
+Phân vị được hiệu chuẩn trên các thế giới riêng bằng phân vị của tỷ lệ số bán thực trên dự báo theo khoảng dự báo, tách cửa sổ
+thường và cửa sổ có khuyến mãi hoặc đóng cửa. Trên test, khoảng P10–P90 phủ 79,9% / 80,7% / 80,6% (7 / 14 / 28 ngày) với cửa sổ có
+dự báo từ 3 đơn vị. Tính cả cửa sổ nhu cầu thấp (nhiều số 0) thì độ phủ là 85–89% vì khoảng đóng luôn phủ khối lượng tại 0. Khoảng
+dự báo mô tả **số bán quan sát của cửa sổ không hết hàng**, không phải nhu cầu đã mất do hết hàng.
+
+## 6. Giới hạn đã biết
+
+1. **Khoảng cách mô phỏng và thực tế.** Mọi điểm số là trong thế giới do chúng tôi sinh ra. Model chưa từng thấy dữ liệu bán lẻ
+   thật, và hiệu ứng thật của Tết và khuyến mãi tại Việt Nam có thể khác.
+2. **Hệ số riêng của từng cửa hàng.** Model hồi quy về hệ số trung bình của các thế giới huấn luyện. Nếu Tết của một cửa hàng mạnh hơn
+   trung bình, đỉnh trước Tết bị đánh giá thấp (trên validation chỉ đạt 74–77% mức thật, trong đó phần do kiểm duyệt khoảng 5–7
+   điểm). Cách xử lý đã đo: hiệu chỉnh mức bằng tỷ lệ `Σ thực / Σ dự báo` của các backtest gần nhất đưa bias từ 3–10% xuống 0–3%.
+3. **Kiểm duyệt do hết hàng.** Ngày hết hàng chỉ cho biết nhu cầu ≥ số bán. Bản huấn luyện có xét kiểm duyệt (model B) sửa bias
+   trung bình (−4,9% xuống −1,4%) nhưng không cải thiện độ chính xác trên test nên không được chọn.
+4. **SKU thưa.** Với SKU có dưới 30% ngày có bán (đa số SKU trong dữ liệu mô phỏng), model không tốt hơn `mean_28` trên WAPE cửa
+   sổ 7 ngày (92,1% so với 90,2%); chỉ số này rất nhạy với tổng nhỏ.
+5. **Đặc trưng không cần thiết.** Ablation cho thấy nhóm khuyến mãi lịch sử, cùng kỳ năm trước và nhóm sự kiện không bắt buộc (bỏ
+   từng nhóm không làm giảm chất lượng, vì lịch và `day_of_year` chứa thông tin tương đương). Điều này cho phép chạy model khi cửa hàng
+   chưa đủ một năm lịch sử.
+6. **Danh mục.** `category_id` đóng góp khoảng 1 điểm phần trăm; danh mục thật khác 8 nhóm mô phỏng, cần ánh xạ hoặc bỏ đặc trưng này.
+7. **Lịch.** Bảng âm lịch chỉ có 2018–2029 (thư viện nguồn tính theo giờ Trung Quốc và lệch Tết 2030), nên model chỉ nhận ngày
+   đến hết 2028.
+8. **Trộn thế giới huấn luyện không chứng minh được lợi ích rõ ràng** so với chỉ huấn luyện ở mức danh nghĩa (tốt hơn ở một thế giới
+   stress, kém hơn ở một thế giới khác); giữ lại vì không gây hại.
+
+## 7. Khuyến nghị khi đưa vào ứng dụng
+
+- Trả về baseline `mean_28` (ghi rõ) khi lịch sử dưới 28 ngày, ít hơn 7 ngày có cờ hết hàng xác nhận hoặc cờ hết hàng chưa biết.
+- Hiệu chuẩn lại khoảng dự báo và mức dự báo bằng backtest của chính cửa hàng ngay khi có đủ dữ liệu (bảng hiệu chuẩn được lưu
+  tách riêng trong artifact để thay thế).
+- Luôn gắn nhãn "huấn luyện trên dữ liệu mô phỏng" cho kết quả và để chủ cửa hàng duyệt đơn nhập.
+- Theo dõi sai số thực so với dự báo và so sánh với `mean_28` theo từng nhóm hàng; nếu model không tốt hơn thì tự động quay về baseline.
+
+## 8. Tái lập
+
+Mã, seed và vai trò của từng thế giới nằm trong `abcml/training/worlds.py`; lệnh chạy lại từng giai đoạn ở [../README.md](../README.md).
+LightGBM chỉ tất định khi cùng phiên bản và cùng số luồng. Không có dữ liệu cá nhân trong bất kỳ bước nào.

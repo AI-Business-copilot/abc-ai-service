@@ -23,7 +23,7 @@ tương lai đã biết (known-future covariates) để học được cấu tr�
 | 1 | Lịch Việt Nam + simulator v3 (khuyến mãi, lễ, Tết, vòng đời, hết hàng) (đã xong) | Test qua; kiểm tra headroom: biết yếu tố tương lai giảm rõ sai số trong cửa sổ sự kiện |
 | 2 | Đặc trưng (quá khứ + tương lai đã biết) và bộ dựng cửa sổ huấn luyện (đã xong) | Test chống rò rỉ: đặc trưng chỉ dùng thông tin có tại thời điểm dự báo |
 | 3 | Huấn luyện LightGBM toàn cục theo ngày trên nhiều thế giới mô phỏng; so sánh biến thể; tune bằng Optuna trên thế giới chưa thấy; khoảng dự báo hiệu chuẩn P10/P50/P90 theo cửa sổ 7/14/28 ngày; giải thích (SHAP, đường hiệu ứng); artifact v2 và `Predictor` (đã xong, còn lệch đỉnh Tết, xem 3.12) | Artifact có checksum và hash lược đồ; test khớp huấn luyện/payload; độ phủ ≈ 80% |
-| 4 | Đánh giá: cửa sổ thường / khuyến mãi / lễ / quanh Tết; test lệch giả định (đổi hệ số ±30%); ablation đặc trưng; so với baseline lịch thống kê | Báo cáo + biểu đồ, kết luận trung thực |
+| 4 | Sửa lệch do hết hàng (EM Poisson bị cắt); đánh giá một lần trên thế giới test khóa so với `mean_28`, SES, Croston, quy tắc lịch (IPF) và model v1; ablation đặc trưng; độ bền với giả định sai (thế giới stress, thích ứng); mô phỏng nhập hàng; báo cáo và model card (đã xong, xem 4.15) | Ngưỡng đã đăng ký trước ở 4.10; test truy cập đúng một lần |
 | 5 | Tích hợp service và backend: payload thêm khuyến mãi và lịch; bỏ ràng buộc `dataset_kind`; fallback về baseline khi model thua backtest | Test tích hợp, tài liệu |
 | 4b (tùy chọn) | Chạy cùng pipeline trên dữ liệu có khuyến mãi thật công khai (Favorita, IVin) để chứng minh phương pháp | Báo cáo riêng, không dùng để tuyên bố độ chính xác tại VN |
 
@@ -413,3 +413,241 @@ Tết (mô hình đạt 75–81% mức thật) và nhẹ hơn ở mọi nhóm (k
 hàng, nên những ngày nhu cầu cao nhất, cũng là ngày hết hàng, bị loại khỏi huấn luyện. Điều này ảnh hưởng đúng lúc cần
 nhập hàng nhiều nhất. Giai đoạn 4 cần thử huấn luyện có xét kiểm duyệt (ví dụ giữ ngày hết hàng như cận dưới của nhu cầu,
 hoặc điều chỉnh trọng số), cùng với việc đo trên thế giới test khóa và các thế giới lệch giả định.
+
+## Giai đoạn 4: kế hoạch chi tiết
+
+**Mục tiêu:** (1) sửa lỗi đánh giá thấp nhu cầu quanh sự kiện do ngày hết hàng bị loại khỏi nhãn; (2) đo chất lượng thật
+của model trên các thế giới test chưa từng dùng, so với nhiều baseline công bằng; (3) chứng minh được thành phần nào tạo
+ra lợi ích (ablation) và model bền đến đâu khi giả định sai; (4) quy đổi sai số thành tác động nghiệp vụ nhập hàng;
+(5) viết báo cáo và model card trung thực để bảo vệ.
+
+### 4.1 Đăng ký trước: ứng viên, chỉ số và ngưỡng
+
+Phần này (cùng 4.10) được chốt **trước khi** chạm vào thế giới test, nhằm tránh chọn kết quả sau khi đã xem.
+
+- Ứng viên cho test: A = artifact v2 hiện có (huấn luyện chỉ trên ngày không hết hàng); B = bản huấn luyện có xét kiểm duyệt
+  (4.3) nếu qua cổng chấp nhận trên validation. Không có ứng viên nào khác; tuning thêm sau khi xem test bị cấm.
+- Test chỉ chạy **một lần**: hàm chạy test ghi `artifacts/evaluation/test-access.json` (checksum ứng viên, thời điểm, danh
+  sách thế giới); chạy lại sẽ bị từ chối trừ khi có cờ cưỡng bức kèm lý do được ghi vào báo cáo.
+- Chỉ số: WAPE và bias trên số bán quan sát (cửa sổ không hết hàng) **và** trên nhu cầu kỳ vọng của simulator (chỉ có trong
+  mô phỏng); pinball loss của P10/P50/P90; độ phủ và độ rộng khoảng; số cửa sổ mỗi nhóm.
+
+### 4.2 Thế giới mới
+
+| Vai trò | Seed | Cấu hình | Dùng cho |
+|---|---|---|---|
+| ablation | 121–128 | danh nghĩa (`effect_scale` 1, cường độ khuyến mãi 1) | Huấn luyện bản "chỉ danh nghĩa" để kiểm tra giá trị của việc trộn thế giới |
+| stress | 221 / 222 / 223 / 224 | `effect_scale` 0,7 / `effect_scale` 1,3 / cường độ khuyến mãi 0,5 / `world_jitter` 0,5 | Phát triển và đo độ bền (nhãn 2025); không dùng cho kết luận cuối |
+
+Các thế giới test 311 và 312 (`effect_scale` 0,7 và 1,3) chỉ để xác nhận kết quả độ bền ở bước cuối. Mọi vai trò đều được
+bảo vệ bởi `load_world` như Giai đoạn 3.
+
+### 4.3 Huấn luyện có xét kiểm duyệt
+
+**Bằng chứng vấn đề (đo trên validation):** 15,3% số dòng trong 10 ngày trước Tết là ngày hết hàng (trung bình toàn bộ
+6,6%), số bán chỉ bằng 82% nhu cầu thật; ở các ngày hết hàng số bán trung bình 0,50 so với nhu cầu 1,32. Model chỉ học từ
+ngày không hết hàng nên đỉnh trước Tết thấp khoảng 25%.
+
+**Phương pháp (EM cho Poisson bị cắt phải):** một ngày hết hàng nghĩa là nhu cầu `D ≥ y`. Với `D ~ Poisson(μ)`:
+`E[D | D ≥ y] = μ · P(D ≥ y − 1) / P(D ≥ y)` (bằng `μ` khi `y = 0`).
+
+1. Vòng 0: model hiện tại (chỉ ngày không hết hàng).
+2. Vòng r: tính `μ` bằng model vòng trước; với ngày hết hàng đã niêm yết và mở cửa thì thay nhãn bằng giá trị kỳ vọng
+   trên, giới hạn không quá 5 lần `μ`; ngày không hết hàng giữ nhãn thật; huấn luyện lại với cùng tham số đã tune.
+3. Lặp tối đa 3 vòng; chọn vòng theo **log-likelihood Poisson bị cắt** trên validation, một chỉ số chỉ dùng dữ liệu quan sát
+   (không cần nhu cầu ẩn) nên áp dụng được ngoài thực tế. Ngày hết hàng đóng góp `log P(D ≥ y)`.
+
+Poisson là xấp xỉ vì simulator quá phân tán; phương án dự phòng là trọng số thay vì thay nhãn.
+
+**Cổng chấp nhận (đo trên validation, nhu cầu thật chỉ để kiểm chứng):** đường hiệu ứng Tết lệch tối đa ≤ 10% và bias
+trung bình so với nhu cầu kỳ vọng trong ±3%; WAPE trên số bán quan sát (cửa sổ không hết hàng) không xấu hơn quá 3%, vì
+cửa sổ không hết hàng thiên về nhu cầu thấp nên dự báo đúng nhu cầu cao hơn trông "tệ" trên chỉ số này. Nếu không qua cổng,
+giữ ứng viên A và ghi kết quả âm.
+
+**Khoảng dự báo:** model B dự báo nhu cầu, không phải số bán đã bị cắt, nên cần quyết định đối tượng hiệu chuẩn:
+(a) số bán quan sát của cửa sổ không hết hàng (cách Giai đoạn 3, dùng được ngoài thực tế), hoặc (b) tổng nhu cầu ẩn của
+simulator (chỉ có trong mô phỏng, đúng với mục đích đặt hàng). Báo cáo cả hai độ phủ; artifact lưu cả hai bảng và ghi rõ
+bảng nào mặc định.
+
+### 4.4 Baseline so sánh (cùng cửa sổ, cùng lịch sử)
+
+**4.3a Ghi nhận bổ sung (viết sau khi chạy EM trên validation, trước khi chạm test).** Chạy 3 vòng EM, vòng 1 tốt nhất theo
+log-likelihood bị cắt (0,79501 so với 0,79557 của vòng 0; các vòng sau không cải thiện). Kết quả với cổng đã đăng ký:
+bias so với nhu cầu kỳ vọng từ −4,9% còn −1,4% (đạt), WAPE quan sát tăng 2,0% (đạt, ngưỡng 3%), nhưng đường Tết vẫn lệch tối
+đa 22,6% (không đạt ≤ 10%). Kiểm tra thêm cho thấy điều kiện này gộp hai nguyên nhân: trên **chính các thế giới train**, tỷ lệ
+dự báo/nhu cầu thật trong 10 ngày trước Tết tăng từ 0,894 lên 0,941 sau EM (phần do kiểm duyệt đang được sửa), còn trên
+validation chỉ 0,755 lên 0,782 vì hai thế giới validation có hệ số Tết mạnh hơn trung bình train (nhu cầu thật/baseline
+là 1,90 và 2,22 so với 1,5–2,0, trung bình khoảng 1,9) và model, không biết hệ số riêng của thế giới, hồi quy về trung bình.
+Do đó cổng đã đăng ký đo sai thứ cần đo. **Sửa đổi (chỉ dựa trên validation, ghi lại trước khi chạy test):** dùng bốn điều kiện
+(bias trong ±3%; WAPE quan sát không xấu hơn quá 3%; tỷ lệ trước Tết trong mẫu train tăng ít nhất 0,03; tỷ lệ trước Tết trên
+validation không giảm). Vòng 1 đạt cả bốn. Cổng cũ vẫn được báo cáo là không đạt. Cả A và B vào test, và để không chọn theo
+kết quả test, **quy tắc khuyến nghị đăng ký trước:** B thay A nếu trên các thế giới test danh nghĩa (a) WAPE 7 ngày trên nhu
+cầu kỳ vọng ở cửa sổ dịch chuyển không kém A quá 1% và (b) tỷ lệ đáp ứng ở cùng mức tồn trong mô phỏng nhập hàng cao hơn A; nếu
+không, A giữ vai trò khuyến nghị. Phần thiếu do khác biệt giữa các thế giới không sửa được bằng huấn luyện; hướng giải quyết là
+thích ứng bằng backtest của chính cửa hàng (4.5 mục 5).
+
+| Baseline | Mô tả |
+|---|---|
+| `mean_28` | Trung bình 28 ngày không hết hàng, nhân số ngày |
+| Seasonal naive 7 | Lặp lại tuần gần nhất |
+| SES, Croston-SBA | Hằng số và cách tính của `forecast_core.py`; bản vector hóa có test đối chiếu với bản gốc |
+| **Quy tắc lịch (calendar rule)** | `baseline_rate × hệ số` với hệ số nhân theo thứ, mức giảm giá, khoảng độ lệch của từng sự kiện lớn, ngày lễ, ngày lương, fit trên các thế giới train bằng IPF (lặp tỷ lệ cho mô hình log-tuyến tính Poisson). Là baseline thống kê mạnh nhất không dùng ML và không biết độ co giãn riêng từng SKU |
+| Model v1 đang chạy | Artifact `run-next-day-42` qua `forecast_core.py` trên mẫu khoảng 12.000 cửa sổ có phân tầng theo nhóm |
+| Oracle | Dự báo "biết hết hệ số tương lai" của Giai đoạn 1, là giới hạn trên |
+
+Quy tắc lịch trả lời câu hỏi mà hội đồng chắc chắn hỏi: model ML tốt hơn một mô hình thống kê có cùng thông tin lịch ở đâu.
+
+### 4.5 Thí nghiệm trên validation và stress (không dùng test)
+
+Tất cả dùng tham số V4 đã tune, `learning_rate` 0,1 và dừng sớm để mỗi lần huấn luyện lại chỉ vài phút.
+
+1. **Ablation theo nhóm:** bỏ từng nhóm đặc trưng (`level`, `weekday`, `promo_hist`, `static`, `yearly`, `calendar`, `event`,
+   `closure`, `promo_future`), bỏ riêng `category_id` (độ bền khi danh mục thật khác), bỏ riêng đặc trưng cùng kỳ năm trước
+   (cửa hàng thật có thể chưa đủ một năm lịch sử). Báo cáo độ giảm lợi ích (gain) so với `mean_28` ở cửa sổ dịch chuyển.
+2. **Đường cong học:** huấn luyện với 1, 2, 4, 8 thế giới để biết thêm dữ liệu mô phỏng còn giúp được không.
+3. **Giá trị của việc trộn thế giới:** bản huấn luyện trên 101–108 (trộn) so với 121–128 (danh nghĩa), đánh giá trên
+   validation và 4 thế giới stress.
+4. **Độ bền:** model cuối trên 4 thế giới stress: lợi ích so với `mean_28` và quy tắc lịch, độ lệch độ phủ khoảng dự báo.
+5. **Thích ứng khi giả định sai:** (i) hiệu chuẩn lại khoảng dự báo từ cửa sổ nửa đầu 2025 của chính thế giới đó rồi đo độ phủ
+   nửa sau; (ii) hiệu chỉnh mức bằng tỷ lệ `Σ thực / Σ dự báo` của các cửa sổ backtest gần nhất (toàn cửa hàng, không theo SKU)
+   rồi đo bias và WAPE. Kết quả là cơ sở để thiết kế hiệu chuẩn bằng backtest của cửa hàng thật ở Giai đoạn 5.
+
+### 4.6 Đánh giá trên test khóa (một lần)
+
+Thế giới 301–304 (2026) cho kết quả chính; 311 và 312 cho độ bền. Mỗi cửa sổ 7/14/28 ngày, báo cáo theo:
+
+- **Ngữ cảnh** (xác định từ đặc trưng biết trước, không dùng nhu cầu ẩn): thường (không khuyến mãi, không sự kiện);
+  có khuyến mãi (mức nhẹ ≤ 15% và sâu > 15%); Tết trước (độ lệch −21..−1) và Tết sau (0..+14); sự kiện quà tặng (14/2, 8/3,
+  20/10, Ngày của Mẹ, 20/11, Noel, Trung Thu); ngày đôi và Black Friday; khai giảng; cửa sổ có ngày đóng cửa.
+- **Nhóm con:** SKU mới (dưới 90 ngày niêm yết), nhu cầu thưa (tỷ lệ ngày bán dưới 30%), khối lượng lớn, SKU hay hết hàng
+  (trên 10% ngày hết hàng gần đây), từng nhóm hàng và ngành, từng bước dự báo h.
+- **Khoảng dự báo:** độ phủ P10–P90 và P05–P95, độ rộng trung bình, pinball loss, theo các nhóm trên.
+- Bảng so với mọi baseline ở 4.4 và bảng "mất bao nhiêu khi chuyển từ validation sang test" để chỉ ra rò rỉ ngầm nếu có.
+
+### 4.7 Mô phỏng nhập hàng (quy đổi sai số thành giá trị)
+
+Mỗi SKU chạy chính sách xem xét định kỳ 7 ngày, lead time 7 ngày, mức nhập tới `S` (order-up-to) trên thế giới test 2026
+với **nhu cầu thật của simulator** làm nhu cầu phát sinh: `S` lấy từ phân vị của tổng 14 ngày của model (P50, P75, P90, P95) so
+với `mean_28 × 14 + z · σ_28 · √14` (z = 0, 0,67, 1,28, 1,64). Đo tỷ lệ đáp ứng (fill rate), tỷ lệ ngày hết hàng và tồn trung
+bình, rồi so sánh **tỷ lệ đáp ứng ở cùng mức tồn trung bình** (đường đánh đổi). Giới hạn cần nêu: một tầng, không MOQ, không
+chi phí đặt hàng, nhu cầu thật chỉ có trong mô phỏng. Cần bộ dựng có chế độ mốc đều (7 ngày, pha cố định theo SKU).
+
+### 4.8 Cấu trúc mã
+
+- `abcml/training/worlds.py`: thêm vai trò ablation và stress.
+- `abcml/training/censoring.py`: log-likelihood bị cắt, nhãn kỳ vọng, vòng EM.
+- `abcml/training/baselines.py`: SES, Croston, seasonal naive vector hóa; `CalendarRule` (IPF); cầu nối model v1.
+- `abcml/training/evaluation.py`: nhóm cửa sổ theo ngữ cảnh và nhóm con, bảng so sánh, pinball loss, chạy test một lần.
+- `abcml/training/experiments.py`: ablation, đường cong học, trộn thế giới, stress, thích ứng.
+- `abcml/training/business.py`: mô phỏng nhập hàng.
+- `abcml/features/builder.py`: tùy chọn mốc đều.
+- CLI `python -m abcml.training censoring | baselines | experiments | test | business | report`; sinh `docs/evaluation-report.md`
+  và `docs/model-card.md` (mục đích, dữ liệu, kết quả, giới hạn, khuyến nghị sử dụng).
+
+### 4.9 Kiểm thử
+
+1. Nhãn kỳ vọng bị cắt: bằng `μ` khi `y = 0`; không nhỏ hơn `y`; khớp ước lượng Monte Carlo của `E[D | D ≥ y]`; giới hạn 5 lần `μ`.
+2. Log-likelihood bị cắt khớp tính tay trên ví dụ nhỏ; EM trên dữ liệu Poisson giả bị cắt phục hồi được `μ` thật (sai lệch nhỏ hơn
+   phương pháp bỏ ngày hết hàng).
+3. SES và Croston vector hóa khớp `forecast_core.baseline` trên mẫu ngẫu nhiên.
+4. `CalendarRule`: phục hồi hệ số thật trên dữ liệu giả có hệ số biết trước; dự báo không âm; ngày đóng cửa bằng 0.
+5. Nhóm cửa sổ: loại trừ và đếm đúng trên ví dụ dựng tay; không dùng khối `eval_only`.
+6. Chạy test một lần: lần hai bị từ chối; vai trò thế giới vẫn bị kiểm tra; không đọc được thế giới test ngoài hàm này.
+7. Mô phỏng nhập hàng: bảo toàn tồn; nhu cầu bằng 0 cho tỷ lệ đáp ứng định nghĩa rõ; chính sách với dự báo hoàn hảo đạt tỷ lệ
+   đáp ứng cao nhất ở cùng tồn.
+
+### 4.10 Tiêu chí hoàn thành (ngưỡng đã đăng ký)
+
+1. **Kiểm duyệt:** nếu chấp nhận bản B thì đạt cổng ở 4.3; nếu không thì ghi kết quả âm và giữ A.
+2. **Test danh nghĩa (301–304), cửa sổ 7 ngày dịch chuyển ≥ 25%:** WAPE trên số bán quan sát thấp hơn `mean_28` ít nhất 20% và
+   không kém kết quả validation quá 5 điểm phần trăm.
+3. **So với quy tắc lịch:** báo cáo ở mọi nhóm; mong đợi model không kém quy tắc ở cửa sổ dịch chuyển và tốt hơn ở cửa sổ
+   khuyến mãi (nhờ độ co giãn riêng từng SKU). Nếu quy tắc lịch thắng, ghi rõ và phân tích nguyên nhân thay vì bỏ qua.
+4. **So với model v1 đang chạy:** model mới có WAPE thấp hơn ở các nhóm sự kiện và khuyến mãi ở cả ba độ dài cửa sổ.
+5. **Độ bền:** trên thế giới stress và 311/312, lợi ích so với `mean_28` ở cửa sổ dịch chuyển vẫn dương; sụt giảm so với danh
+   nghĩa không quá 10 điểm phần trăm; sau hiệu chuẩn lại, độ phủ P10–P90 ở cửa sổ từ 3 đơn vị lệch dưới 3 điểm phần trăm so với 80%.
+6. **Khoảng dự báo trên test:** độ phủ P10–P90 ở cửa sổ từ 3 đơn vị trong 77–83%.
+7. **Nhập hàng:** ở cùng mức tồn trung bình, tỷ lệ đáp ứng của chính sách dùng model không thấp hơn chính sách `mean_28`; báo cáo
+   mức chênh.
+8. **Kỷ luật:** `test-access.json` ghi đúng một lần truy cập; không có lựa chọn nào dựa trên kết quả test.
+9. **Tài liệu:** `docs/evaluation-report.md` và `docs/model-card.md` đầy đủ, có phần giới hạn; roadmap và README cập nhật; mọi
+   test qua.
+
+### 4.11 Thứ tự thực hiện và ngân sách máy
+
+1. Thêm vai trò, sinh 8 + 4 thế giới mới (khoảng 1 phút), mốc đều trong bộ dựng.
+2. `censoring.py` và test; chạy tối đa 3 vòng EM (khoảng 20–30 phút); quyết định bản B theo cổng 4.3.
+3. `baselines.py` và test; fit quy tắc lịch (vài phút).
+4. Thí nghiệm validation và stress (khoảng 15 lần huấn luyện lại, khoảng 45–60 phút).
+5. Chốt ứng viên; nếu chọn B thì hiệu chuẩn lại và đóng gói artifact mới (khoảng 10 phút); kiểm thử toàn bộ.
+6. Chạy test một lần, mô phỏng nhập hàng, so với v1.
+7. Sinh báo cáo và model card; cập nhật tài liệu.
+
+### 4.12 Rủi ro
+
+- **EM không ổn định hoặc phóng đại nhu cầu:** giới hạn 5 lần `μ`, tối đa 3 vòng, chọn theo likelihood chỉ dùng dữ liệu quan sát,
+  phương án dự phòng bằng trọng số.
+- **Ngày hết hàng có thể bán đủ nhu cầu (hết đúng lúc kết thúc ngày):** xử lý là cắt phải (`D ≥ y`) nên thận trọng hơn thực tế.
+- **Đánh giá vòng tròn:** test cùng bộ sinh với train nên điểm số là điểm tổng quát hóa trong thế giới mô phỏng; chỉ test lệch giả
+  định (311, 312, stress) mới nói về độ bền; không đủ để kết luận cho cửa hàng thật.
+- **Nhiều so sánh trên cùng dữ liệu:** các thí nghiệm ở 4.5 chạy trên validation và stress, test chỉ dành cho ứng viên cuối.
+- **Quy tắc lịch quá mạnh:** nếu ngang model, kết luận trung thực là phần lớn lợi ích đến từ đặc trưng lịch và khuyến mãi chứ
+  không từ ML; phần ML còn lại là độ co giãn riêng từng SKU và tương tác.
+- **Mô phỏng nhập hàng đơn giản:** chỉ minh họa giá trị, không phải ước lượng tiết kiệm thực tế.
+
+### 4.13 Giai đoạn 4b (tùy chọn, ngoài tiêu chí)
+
+Sau khi có kết quả test, nếu còn thời gian: kiểm tra phương pháp (không phải model mô phỏng) trên dữ liệu có khuyến mãi thật.
+Ứng viên: bộ IVin datathon 2026 trong `abc-backend\tmp\round1-main\dataset` (50 chương trình khuyến mãi, 714.669 dòng đơn hàng,
+38,7% có mã khuyến mãi; là dữ liệu cuộc thi, có thể do ban tổ chức sinh ra) và Favorita (có `onpromotion` nhưng thiếu file ngày
+lễ). Điều kiện trước: xác minh giấy phép và nguồn gốc, gộp theo nhóm hàng và ngày (SKU quá thưa), chỉ dùng tập con đặc trưng
+có sẵn (không có tồn kho theo ngày nên không xử lý hết hàng). Kết quả chỉ nói về việc đặc trưng lễ và khuyến mãi có giúp trên
+dữ liệu không do simulator của chúng ta sinh ra, không dùng để tuyên bố độ chính xác tại cửa hàng Việt Nam.
+
+### 4.14 Đầu vào cho Giai đoạn 5
+
+Giai đoạn 4 chốt: artifact cuối (A hoặc B), đối tượng hiệu chuẩn mặc định của khoảng dự báo, danh sách ngưỡng bắt buộc fallback về
+baseline (ví dụ lịch sử quá ngắn, hết hàng nhiều), thiết kế hiệu chuẩn lại bằng backtest của cửa hàng, và hợp đồng payload (khuyến
+mãi theo biến thể, lịch mở cửa, danh mục) cùng ánh xạ danh mục của cửa hàng sang `category_id` hoặc bỏ đặc trưng này.
+
+### 4.15 Kết quả triển khai
+
+Đã hoàn thành: vai trò thế giới mới (ablation, stress) và khóa thế giới test, `censoring.py` và `censored_training.py`,
+`baselines.py`, `evaluation.py`, `experiments.py`, `business.py`, `final_evaluation.py`, `report.py`, bộ dựng với mốc đều;
+25 test mới (tổng 95 test). Báo cáo đầy đủ sinh tự động: [evaluation-report.md](evaluation-report.md); model card:
+[model-card.md](model-card.md). Test truy cập đúng một lần (`artifacts/evaluation/test-access.json`, không có cờ cưỡng bức).
+
+**Kiểm duyệt (4.3, 4.3a).** Vòng EM 1 được chọn nhưng chỉ sửa được phần do kiểm duyệt (tỷ lệ dự báo/thật trước Tết trong mẫu train
+0,894 lên 0,941); trên test, model B kém model A ở cả WAPE quan sát lẫn nhu cầu kỳ vọng (WAPE 7 ngày dịch chuyển trên nhu cầu kỳ
+vọng 21,3% so với 20,9%) và bằng A trong mô phỏng nhập hàng, nên theo quy tắc đã đăng ký **A giữ vai trò khuyến nghị**. Kết luận
+trung thực: cổng đã đăng ký không đạt (đường Tết lệch 22,6%), và phần lớn thiếu hụt đỉnh Tết trên validation đến từ khác biệt hệ số
+giữa các thế giới chứ không phải kiểm duyệt.
+
+**Test danh nghĩa (4 thế giới, 84.630 cửa sổ):** model A giảm WAPE so với `mean_28` (cách service v1 tính) lần lượt 21,3% / 27,6% /
+34,6% ở cửa sổ dịch chuyển 7 / 14 / 28 ngày và 2,9% / 5,1% / 7,7% ở cửa sổ ổn định; so với quy tắc lịch (IPF) là 14,2% / 19,7% / 26,6%
+ở cửa sổ dịch chuyển; tốt hơn quy tắc lịch ở mọi ngữ cảnh, và tốt hơn model v1 đang chạy (WAPE 7 ngày toàn bộ 43,5% so với 52,4%;
+bản LightGBM thuần của v1 có WAPE gần 98%). So với validation cùng định nghĩa, lợi ích ở cửa sổ dịch chuyển 7 ngày giảm từ 24,9% còn
+21,3% (3,7 điểm phần trăm). Điểm yếu: SKU thưa (72% cửa sổ), model không tốt hơn `mean_28` (92,1% so với 90,2%).
+
+**Khoảng dự báo:** P10–P90 phủ 79,9% / 80,7% / 80,6% ở cửa sổ từ 3 đơn vị (85–89% tính cả cửa sổ nhu cầu thấp).
+
+**Độ bền:** trên hai thế giới test lệch giả định (`effect_scale` 0,7 và 1,3) lợi ích 17,3% và 29,4% (sụt tối đa 3,9 điểm); trên bốn
+thế giới stress từ 19,9% đến 28,5%. Hiệu chỉnh mức bằng backtest nửa đầu năm đưa bias từ 3–10% xuống 0–3%; độ phủ sau hiệu chuẩn lại
+lệch tối đa 3,1 điểm phần trăm so với 80% (vượt ngưỡng 3 điểm đúng 0,1 ở một thế giới, nên tiêu chí 5 được ghi là không đạt).
+
+**Nhập hàng:** chính sách theo P90 của model đạt tỷ lệ đáp ứng 93,2% với tồn 4,16 đơn vị/SKU-ngày, cao hơn 4,7 điểm phần trăm so với
+`mean_28 + z·σ` ở cùng mức tồn (quy tắc lịch: 2,6 điểm).
+
+**Ablation (validation):** bỏ toàn bộ đặc trưng biết trước giảm lợi ích ở cửa sổ dịch chuyển từ 24,7% xuống 11,9% và làm model tệ hơn
+`mean_28` ở cửa sổ ổn định; bỏ riêng kế hoạch khuyến mãi tương lai (24,7% xuống 18,8%) và mức bán lịch sử (xuống 22,0%) là hai mất mát
+lớn nhất; bỏ lịch cộng sự kiện cùng lúc mất 1,3 điểm; bỏ riêng từng nhóm sự kiện, khuyến mãi lịch sử hay cùng kỳ năm trước không mất
+gì. Đường cong học: 1 / 2 / 4 / 8 thế giới cho 21,9% / 23,9% / 24,3% / 24,7%. Huấn luyện chỉ danh nghĩa so với trộn thế giới: kết quả
+lẫn lộn (±1 điểm), chưa chứng minh được lợi ích của việc trộn.
+
+**Đối chiếu tiêu chí 4.10:** đạt các tiêu chí 2, 3, 4, 6, 7, 8; không đạt tiêu chí 1 (cổng đăng ký cho kiểm duyệt) và tiêu chí 5 (độ
+phủ lệch 3,1 so với ngưỡng 3 điểm); tiêu chí 9 (tài liệu) đạt. Giai đoạn 4b chưa thực hiện.
+
+**Đầu vào cho Giai đoạn 5 (4.14):** artifact cuối là model A; model chạy được khi chưa đủ một năm lịch sử (bỏ cùng kỳ năm trước và
+khuyến mãi lịch sử không mất gì); cần fallback về `mean_28` khi lịch sử dưới 28 ngày hoặc thiếu cờ hết hàng; hiệu chỉnh mức và khoảng dự
+báo bằng backtest của cửa hàng; payload cần khuyến mãi theo biến thể cho 28 ngày tới, lịch mở cửa và danh mục (hoặc bỏ `category_id`,
+mất khoảng 1 điểm phần trăm).

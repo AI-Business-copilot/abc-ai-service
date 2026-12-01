@@ -9,7 +9,8 @@ from abcml.features import builder, schema
 from abcml.features.builder import FeatureFrame
 from abcml.training import worlds
 
-STRIDES = {worlds.TRAIN: 14, worlds.VALIDATION: 7, worlds.CALIBRATION: 7, worlds.TEST: 7}
+STRIDES = {worlds.TRAIN: 14, worlds.ABLATION: 14, worlds.VALIDATION: 7, worlds.CALIBRATION: 7, worlds.STRESS: 7,
+           worlds.TEST: 7}
 # Frames are cached on disk; they are plain arrays and cheap to reload.
 CACHE_NAME = "frames"
 

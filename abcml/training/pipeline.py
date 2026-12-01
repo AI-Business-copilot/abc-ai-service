@@ -21,11 +21,15 @@ def _write(path: Path, payload: dict) -> None:
 def validation_scores(variant, booster, validation_frame) -> dict:
     """Daily deviance on usable rows and window metrics of one fitted model on the validation worlds."""
     rates = train.predict_rates(booster, variant, validation_frame.X, validation_frame.baseline)
-    use = validation_frame.valid
-    table = evaluate.window_table(validation_frame, rates)
+    return scores_from_rates(validation_frame, rates)
+
+
+def scores_from_rates(frame, rates: np.ndarray) -> dict:
+    use = frame.valid
+    table = evaluate.window_table(frame, rates)
     report = evaluate.window_report(table)
     return {
-        "deviance": evaluate.poisson_deviance(validation_frame.y[use], rates[use]),
+        "deviance": evaluate.poisson_deviance(frame.y[use], rates[use]),
         "windows": report,
         "gain_7_shifted": evaluate.gain(report, 7, "shifted"),
         "gain_7_stable": evaluate.gain(report, 7, "stable"),

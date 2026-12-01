@@ -84,8 +84,8 @@ tương lai không thắng được `mean_28`. Đây chỉ là kiểm tra đặc
 
 LightGBM toàn cục theo ngày (Poisson, offset baseline, ràng buộc đơn điệu theo mức giảm giá), huấn luyện trên 8 thế giới
 mô phỏng với `effect_scale` và cường độ khuyến mãi khác nhau, chọn và tune trên 2 thế giới validation, hiệu chuẩn khoảng
-dự báo trên 2 thế giới riêng. Mỗi seed có vai trò cố định trong `abcml/training/worlds.py` (6 thế giới test bị khóa đến
-Giai đoạn 4; nạp sai vai trò sẽ báo lỗi). Quy trình và số liệu đầy đủ: mục 3.12 của [docs/roadmap.md](docs/roadmap.md).
+dự báo trên 2 thế giới riêng. Mỗi seed có vai trò cố định trong `abcml/training/worlds.py` (thế giới test bị khóa, chỉ mở bằng
+lệnh `test`; nạp sai vai trò sẽ báo lỗi). Quy trình và số liệu đầy đủ: mục 3.12 của [docs/roadmap.md](docs/roadmap.md).
 
 ```powershell
 foreach ($stage in 'worlds','compare','tune','train','calibrate','explain') {
@@ -108,9 +108,34 @@ result = predictor.forecast(batch)[0]  # daily, totals d7/d14/d28, segments, qua
 
 Kết quả trên thế giới validation (2025, số bán quan sát, cửa sổ không hết hàng): ở cửa sổ yếu tố biết trước dịch chuyển
 ít nhất 25%, WAPE giảm 28% (7 ngày), 33% (14 ngày), 41% (28 ngày) so với `mean_28`; ở cửa sổ ổn định giảm 4%. Khoảng dự báo
-P10–P90 phủ 80% trên cửa sổ có dự báo từ 3 đơn vị. Mô hình đánh giá thấp nhu cầu quanh sự kiện lớn, nặng nhất trước Tết
-(đạt 75–81% mức thật) vì ngày hết hàng bị loại khỏi nhãn; sẽ xử lý ở Giai đoạn 4. Tất cả số liệu là trên dữ liệu mô phỏng,
-không chứng minh độ chính xác tại cửa hàng thật.
+P10–P90 phủ 80% trên cửa sổ có dự báo từ 3 đơn vị. Tất cả số liệu là trên dữ liệu mô phỏng, không chứng minh độ chính xác
+tại cửa hàng thật.
+
+## Đánh giá model v2 (Giai đoạn 4)
+
+Ứng viên A là artifact `v2-v4-synthetic-v3` ở trên; ứng viên B là bản huấn luyện có xét kiểm duyệt (EM cho Poisson bị cắt phải,
+`v2-v4-censored-synthetic-v3`). Các thế giới test (301–312) chỉ được mở một lần bởi lệnh `test` (ghi
+`artifacts/evaluation/test-access.json`; lần hai bị từ chối). Thứ tự chạy lại:
+
+```powershell
+$run = 'artifacts\training\main'
+.\.venv\Scripts\python.exe -m abcml.training worlds
+.\.venv\Scripts\python.exe -m abcml.training censoring --run $run          # 3 vòng EM, khoảng 45 phút
+.\.venv\Scripts\python.exe -m abcml.training censoring-gate --run $run
+.\.venv\Scripts\python.exe -m abcml.training package-censored --run $run --out artifacts\models\v2-v4-censored-synthetic-v3
+foreach ($stage in 'ablation','ablation-extra','curve','mixture') { .\.venv\Scripts\python.exe -m abcml.training $stage --run $run }
+.\.venv\Scripts\python.exe -m abcml.training robustness --run $run --candidate A=artifacts\models\v2-v4-synthetic-v3 --candidate B=artifacts\models\v2-v4-censored-synthetic-v3
+.\.venv\Scripts\python.exe -m abcml.training dry-run --candidate A=artifacts\models\v2-v4-synthetic-v3   # trên validation, không mở test
+.\.venv\Scripts\python.exe -m abcml.training test --candidate A=artifacts\models\v2-v4-synthetic-v3 --candidate B=artifacts\models\v2-v4-censored-synthetic-v3
+.\.venv\Scripts\python.exe -m abcml.training report                               # docs\evaluation-report.md
+```
+
+Kết quả chính trên 4 thế giới test danh nghĩa (WAPE trên số bán quan sát, so với `mean_28` theo cách service v1 tính): model A
+giảm 21,3% / 27,6% / 34,6% ở cửa sổ 7 / 14 / 28 ngày có yếu tố biết trước dịch chuyển, tốt hơn quy tắc lịch thống kê (IPF) 14–27%
+và tốt hơn model v1 đang chạy (43,5% so với 52,4%); khoảng P10–P90 phủ 80% ở cửa sổ từ 3 đơn vị; chính sách nhập hàng theo P90 của
+model có tỷ lệ đáp ứng cao hơn 4,7 điểm phần trăm ở cùng mức tồn. Điểm yếu: đỉnh trước Tết bị đánh giá thấp khi hệ số Tết của cửa
+hàng mạnh hơn trung bình huấn luyện, và SKU thưa không tốt hơn `mean_28`. Báo cáo đầy đủ: [docs/evaluation-report.md](docs/evaluation-report.md);
+model card: [docs/model-card.md](docs/model-card.md).
 
 ## Chạy service (model v1)
 

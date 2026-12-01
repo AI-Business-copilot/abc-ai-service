@@ -88,17 +88,22 @@ class FeatureFrame:
             {key: value[mask] for key, value in self.eval_only.items()}, self.config)
 
 
-def _origins(rng: np.random.Generator, skus: int, first: int, last: int, stride: int) -> np.ndarray:
-    """Per-series origins with random jitter so that origins cover every weekday."""
+def _origins(rng: np.random.Generator, skus: int, first: int, last: int, stride: int, regular: bool = False) -> np.ndarray:
+    """Per-series origins; random jitter covers every weekday, `regular` keeps a fixed phase per series instead."""
     slots = (last - first) // stride + 1
-    return first + stride * np.arange(slots)[None, :] + rng.integers(0, stride, (skus, slots))
+    base = first + stride * np.arange(slots)[None, :]
+    if regular:
+        return base + rng.integers(0, stride, (skus, 1))
+    return base + rng.integers(0, stride, (skus, slots))
 
 
 def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
-          first_origin_date: date | None = None, last_origin_date: date | None = None) -> FeatureFrame:
+          first_origin_date: date | None = None, last_origin_date: date | None = None,
+          regular: bool = False) -> FeatureFrame:
     """Rows for origins at least MIN_HISTORY listed days after a series started.
 
-    Origins of each series are `stride` days apart plus a random jitter in [0, stride).
+    Origins of each series are `stride` days apart plus a random jitter in [0, stride), or with a fixed phase
+    per series when `regular` is set (needed to replay periodic reviews).
     """
     if stride < 1:
         raise ValueError("stride must be positive")
@@ -107,7 +112,7 @@ def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
     horizon = schema.HORIZON
     last = days - horizon
     rng = np.random.default_rng([seed, world_id])
-    origins = _origins(rng, skus, schema.MIN_HISTORY, last, stride)
+    origins = _origins(rng, skus, schema.MIN_HISTORY, last, stride, regular)
     lo = 0 if first_origin_date is None else int((np.datetime64(first_origin_date) - view.dates[0]).astype(int))
     hi = last if last_origin_date is None else int((np.datetime64(last_origin_date) - view.dates[0]).astype(int))
     by_origin = {}

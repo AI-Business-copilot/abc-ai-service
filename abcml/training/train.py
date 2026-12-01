@@ -33,36 +33,67 @@ VARIANTS = {
 }
 
 
-def lgb_params(variant: Variant, params: dict | None = None) -> dict:
+def lgb_params(variant: Variant, params: dict | None = None, names: tuple | None = None) -> dict:
     merged = DEFAULT_PARAMS | (params or {})
     merged = merged | RUNTIME_PARAMS | {"objective": variant.objective}
     if variant.objective == "tweedie":
         merged.setdefault("tweedie_variance_power", 1.3)
     if variant.monotone_discount:
-        merged["monotone_constraints"] = [1 if name == "discount" else 0 for name in schema.FEATURE_NAMES]
+        merged["monotone_constraints"] = [1 if name == "discount" else 0 for name in (names or schema.FEATURE_NAMES)]
     return merged
 
 
-def make_dataset(arrays: tuple, variant: Variant, reference: lgb.Dataset | None = None) -> lgb.Dataset:
+def _names(columns: list | None) -> tuple:
+    return schema.FEATURE_NAMES if columns is None else tuple(schema.FEATURE_NAMES[index] for index in columns)
+
+
+def make_dataset(arrays: tuple, variant: Variant, reference: lgb.Dataset | None = None,
+                 columns: list | None = None) -> lgb.Dataset:
+    """Dataset of (X, y, baseline); `columns` selects a subset of the schema for ablation studies."""
     x, y, baseline = arrays
+    names = _names(columns)
     return lgb.Dataset(
-        x, label=y, init_score=np.log(baseline) if variant.offset else None, reference=reference,
-        feature_name=list(schema.FEATURE_NAMES), categorical_feature=list(schema.CATEGORICAL_FEATURES),
-        free_raw_data=False)
+        x if columns is None else x[:, columns], label=y, init_score=np.log(baseline) if variant.offset else None,
+        reference=reference, feature_name=list(names),
+        categorical_feature=[name for name in names if name in schema.CATEGORICAL_FEATURES], free_raw_data=False)
 
 
 def fit(variant: Variant, params: dict | None, train: tuple, valid: tuple, *, rounds: int = 1000,
-        early_stopping: int = 50) -> tuple:
+        early_stopping: int = 50, columns: list | None = None) -> tuple:
     """Train on `train` and stop early on `valid`; both are (X, y, baseline). Returns (booster, evals)."""
-    train_set = make_dataset(train, variant)
-    valid_set = make_dataset(valid, variant, reference=train_set)
+    train_set = make_dataset(train, variant, columns=columns)
+    valid_set = make_dataset(valid, variant, reference=train_set, columns=columns)
     evals = {}
     booster = lgb.train(
-        lgb_params(variant, params), train_set, num_boost_round=rounds, valid_sets=[valid_set], valid_names=["valid"],
-        callbacks=[lgb.early_stopping(early_stopping, verbose=False), lgb.record_evaluation(evals)])
+        lgb_params(variant, params, _names(columns)), train_set, num_boost_round=rounds, valid_sets=[valid_set],
+        valid_names=["valid"], callbacks=[lgb.early_stopping(early_stopping, verbose=False), lgb.record_evaluation(evals)])
     return booster, evals
 
 
-def predict_rates(booster: lgb.Booster, variant: Variant, x: np.ndarray, baseline: np.ndarray) -> np.ndarray:
-    raw = booster.predict(x, raw_score=True, num_threads=THREADS)
+def predict_rates(booster: lgb.Booster, variant: Variant, x: np.ndarray, baseline: np.ndarray,
+                  columns: list | None = None) -> np.ndarray:
+    raw = booster.predict(x if columns is None else x[:, columns], raw_score=True, num_threads=THREADS)
     return np.exp(raw + np.log(baseline)) if variant.offset else np.exp(raw)
+
+
+def fit_censored(variant: Variant, params: dict | None, train: tuple, valid: tuple, *, rounds: int = 1500,
+                 early_stopping: int = 50) -> tuple:
+    """Fit on (X, imputed label, baseline) and stop early on the censored Poisson likelihood of real sales.
+
+    `valid` is (X, observed sales, baseline, censored flag); early stopping therefore uses observed data only.
+    """
+    from abcml.training import censoring
+
+    train_set = make_dataset(train, variant)
+    valid_set = make_dataset(valid[:3], variant, reference=train_set)
+    flags = valid[3]
+    evals = {}
+
+    def feval(predictions: np.ndarray, dataset: lgb.Dataset):
+        return "censored_nll", censoring.censored_poisson_nll(dataset.get_label(), predictions, flags), False
+
+    merged = lgb_params(variant, params) | {"metric": "None"}
+    booster = lgb.train(merged, train_set, num_boost_round=rounds, valid_sets=[valid_set], valid_names=["valid"],
+                        feval=feval, callbacks=[lgb.early_stopping(early_stopping, verbose=False),
+                                                lgb.record_evaluation(evals)])
+    return booster, evals

@@ -243,6 +243,15 @@ class DatasetFeatureTests(unittest.TestCase):
         other = ft.build(self.ds, 0, stride=14, seed=4)
         self.assertFalse(np.array_equal(other.meta["origin_index"], self.frame.meta["origin_index"]))
 
+    def test_regular_origins_keep_a_fixed_phase_per_series(self):
+        frame = ft.build(self.ds, 0, stride=7, seed=3, regular=True)
+        sku = int(np.flatnonzero(self.ds["launch_index"] <= 0)[0])
+        origins = np.unique(frame.meta["origin_index"][frame.meta["sku_index"] == sku])
+        self.assertGreater(len(origins), 20)
+        self.assertTrue((np.diff(origins) == 7).all())
+        weekdays = {int((value + 3) % 7) for value in frame.meta["origin_day"][frame.meta["sku_index"] == sku]}
+        self.assertEqual(len(weekdays), 1)
+
     def test_origin_date_range_is_respected(self):
         frame = ft.build(self.ds, 0, stride=7, seed=3, first_origin_date=date(2023, 12, 1), last_origin_date=date(2024, 1, 31))
         days = frame.meta["origin_day"]
