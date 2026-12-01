@@ -22,7 +22,7 @@ tương lai đã biết (known-future covariates) để học được cấu tr�
 | 0 | Dọn dẹp, chuyển nghiên cứu hướng cũ vào `legacy/` (đã xong) | Test core vẫn qua, service/backend không đổi |
 | 1 | Lịch Việt Nam + simulator v3 (khuyến mãi, lễ, Tết, vòng đời, hết hàng) (đã xong) | Test qua; kiểm tra headroom: biết yếu tố tương lai giảm rõ sai số trong cửa sổ sự kiện |
 | 2 | Đặc trưng (quá khứ + tương lai đã biết) và bộ dựng cửa sổ huấn luyện (đã xong) | Test chống rò rỉ: đặc trưng chỉ dùng thông tin có tại thời điểm dự báo |
-| 3 | Huấn luyện LightGBM: (A) toàn cục theo ngày, (B) hệ số nhân trên `mean_28`; quantile P10/P50/P90; tune bằng CV theo thời gian; SHAP | Artifact v2 có checksum, lược đồ đặc trưng, báo cáo |
+| 3 | Huấn luyện LightGBM toàn cục theo ngày trên nhiều thế giới mô phỏng; so sánh biến thể; tune bằng Optuna trên thế giới chưa thấy; khoảng dự báo hiệu chuẩn P10/P50/P90 theo cửa sổ 7/14/28 ngày; giải thích (SHAP, đường hiệu ứng); artifact v2 và `Predictor` | Artifact có checksum và hash lược đồ; test khớp huấn luyện/payload; độ phủ khoảng ≈ 80% |
 | 4 | Đánh giá: cửa sổ thường / khuyến mãi / lễ / quanh Tết; test lệch giả định (đổi hệ số ±30%); ablation đặc trưng; so với baseline lịch thống kê | Báo cáo + biểu đồ, kết luận trung thực |
 | 5 | Tích hợp service và backend: payload thêm khuyến mãi và lịch; bỏ ràng buộc `dataset_kind`; fallback về baseline khi model thua backtest | Test tích hợp, tài liệu |
 | 4b (tùy chọn) | Chạy cùng pipeline trên dữ liệu có khuyến mãi thật công khai (Favorita, IVin) để chứng minh phương pháp | Báo cáo riêng, không dùng để tuyên bố độ chính xác tại VN |
@@ -218,3 +218,141 @@ cửa sổ chồng lấn; chất lượng chính thức đo ở Giai đoạn 4.
   làm ablation bỏ `category_id`, Giai đoạn 5 cần ánh xạ danh mục.
 - Độ co giãn ước lượng theo SKU phụ thuộc lịch sử khuyến mãi, SKU mới sẽ là NaN. Cần SKU mới trong tập đánh giá.
 - Chỉ 2 mùa Tết trong train của một thế giới; nhiều seed (nhiều hệ số khác nhau) là cách khắc phục chính.
+
+## Giai đoạn 3: kế hoạch chi tiết
+
+**Mục tiêu:** huấn luyện model dự báo chính thức trên nhiều thế giới mô phỏng, có khoảng dự báo đã hiệu chuẩn và
+giải thích được, đóng gói thành artifact v2 cùng `Predictor` để Giai đoạn 5 chỉ cần gọi. Giai đoạn này chọn model và
+cấu hình bằng thế giới validation; **chưa** đo chất lượng cuối cùng (Giai đoạn 4, trên thế giới test bị khóa).
+
+### 3.1 Điều khiển rò rỉ ở mức "thế giới"
+
+Khi triển khai, cửa hàng thật là một thế giới có hệ số chưa biết, nên khả năng tổng quát hóa sang **thế giới lạ** quan
+trọng hơn tổng quát hóa theo thời gian trong cùng một thế giới. Mỗi seed được gán một vai trò cố định trong
+`abcml/training/worlds.py`; mã huấn luyện từ chối seed không đúng vai trò.
+
+| Vai trò | Seed | Cấu hình sinh | Dùng cho |
+|---|---|---|---|
+| train | 101–108 | `world_jitter` 0,25; `effect_scale` xoay vòng 0,8 / 0,9 / 1,0 / 1,1 / 1,2; `promo_intensity` xoay vòng 0,8 / 1,0 / 1,2 | Huấn luyện (nhãn đến hết 2024, sản phẩm không bị giữ riêng) |
+| validation | 201–202 | danh nghĩa (`effect_scale` 1, `promo_intensity` 1) | Chọn biến thể, tune, dừng sớm (nhãn năm 2025) |
+| calibration | 211–212 | danh nghĩa | Chỉ để hiệu chuẩn khoảng dự báo (nhãn năm 2025) |
+| test | 301–304 danh nghĩa; 311–312 lệch giả định (`effect_scale` 0,7 và 1,3) | | **Khóa đến Giai đoạn 4**; có hàm kiểm tra để không bị nạp nhầm |
+
+Trộn `effect_scale` trong train là một chọn lựa thiết kế (tăng độ bền với giả định sai); Giai đoạn 4 so sánh với bản
+chỉ huấn luyện ở mức danh nghĩa. Ước lượng dữ liệu: mỗi thế giới khoảng 0,35 triệu dòng train với bước 14 ngày, tám thế
+giới khoảng 2,8 triệu dòng, 74 cột float32 khoảng 0,83 GB, đỉnh bộ nhớ khi huấn luyện khoảng 3–4 GB (máy còn 12 GB trống).
+
+### 3.2 Biến thể model (so sánh trước khi tune)
+
+Tất cả là LightGBM trên bảng theo ngày của Giai đoạn 2; dự báo ngày = `baseline × exp(đầu ra)`, ngày đóng cửa nhân 0.
+
+| Biến thể | Khác biệt | Câu hỏi trả lời |
+|---|---|---|
+| V1 | Poisson, offset log baseline (cấu hình đã kiểm tra tín hiệu) | Mốc so sánh chính |
+| V2 | Tweedie, offset, `variance_power` 1,1–1,6 | Dữ liệu quá phân tán có hợp với Tweedie hơn? |
+| V3 | Poisson, không offset | Offset baseline có thật sự giúp? |
+| V4 | V1 cộng ràng buộc đơn điệu `discount` tăng thì nhu cầu không giảm | Kiến thức miền có làm model hợp lý hơn mà không mất độ chính xác? |
+
+Chạy nhanh với tham số cố định, chọn theo Poisson deviance trung bình theo ngày trên dòng hợp lệ của thế giới validation
+năm 2025; hòa thì chọn WAPE 7 ngày ở cửa sổ dịch chuyển. Hai biến thể tốt nhất vào bước tune.
+
+### 3.3 Tinh chỉnh
+
+- Optuna (TPE, seed cố định), 40 lượt. Mỗi lượt dùng khoảng 25% dòng train, `learning_rate` 0,1 và dừng sớm trên validation.
+- Không gian: `num_leaves` 15–127, `min_data_in_leaf` 20–400, `feature_fraction` 0,5–1, `bagging_fraction` 0,6–1,
+  `lambda_l1` và `lambda_l2` 0–10, `max_bin` 63 hoặc 255, `min_gain_to_split`, `cat_smooth`, `min_data_per_group`,
+  `variance_power` (nếu Tweedie).
+- Huấn luyện lại cuối cùng trên toàn bộ train với `learning_rate` 0,03 và dừng sớm trên validation, tối đa 3.000 vòng.
+  Không dùng validation để huấn luyện; việc huấn luyện lại trên train cộng validation với số vòng cố định để dành cho
+  lần triển khai.
+- Không dùng CV theo thời gian trong một thế giới: dữ liệu chỉ có hai mùa Tết và thế giới validation lạ đã phản ánh
+  đúng bài toán tổng quát hóa. Mọi lượt Optuna được ghi lại vào báo cáo.
+- Cố định `deterministic=True`, `force_row_wise` và số luồng để tái lập kết quả trên cùng máy.
+
+### 3.4 Khoảng dự báo (P10/P50/P90)
+
+Phân vị theo ngày không cộng được thành phân vị của tổng 7 ngày, nên hiệu chuẩn ở **mức cửa sổ** 7, 14 và 28 ngày kể
+từ ngày dự báo đầu tiên (đúng thứ backend cần cho lead time).
+
+1. Với mỗi cửa sổ trong thế giới calibration: `ŷ` là tổng dự báo theo ngày (đã nhân cờ mở cửa); `y` là tổng số bán thực,
+   chỉ lấy cửa sổ không hết hàng và đã niêm yết.
+2. Chia `ŷ` thành 12–16 khoảng có số cửa sổ gần bằng nhau (tối thiểu 400 cửa sổ mỗi khoảng) và lưu phân vị
+   (0,05 ... 0,95) của tỷ lệ `y / ŷ` trong từng khoảng; nội suy theo `log ŷ`, ép đơn điệu để P10 ≤ P50 ≤ P90.
+3. Hai tầng độ nhạy: cửa sổ thường và cửa sổ có sự kiện (có khuyến mãi hoặc ngày đóng cửa trong cửa sổ, xác định được từ đặc
+   trưng); thêm tầng theo sự kiện lịch chỉ khi độ phủ lệch quá 5 điểm phần trăm.
+4. `daily_sigma` cho backend xấp xỉ từ độ rộng khoảng 7 ngày: `(P90 − P10) / (2 × 1,2816) / √7`.
+
+Cách này không giả định phân phối, đảm bảo độ phủ đúng trên dữ liệu calibration và dễ hiệu chuẩn lại bằng backtest của
+cửa hàng thật ở Giai đoạn 5. Phương án so sánh (tùy chọn, ở Giai đoạn 4): LightGBM quantile huấn luyện trực tiếp ở mức cửa sổ.
+
+### 3.5 Giải thích và bằng chứng "model học đúng"
+
+- SHAP gốc của LightGBM (`pred_contrib`, không cần thêm thư viện) trên mẫu khoảng 20.000 dòng validation: mức quan trọng
+  theo đặc trưng và theo nhóm đặc trưng.
+- **Đường hiệu ứng so với sự thật mô phỏng:** gom dòng validation theo khoảng độ lệch Tết, theo mức giảm giá, theo thứ trong
+  tuần và so sánh `mean(dự báo / baseline)` với `mean(oracle_rate / baseline)` từ khối `eval_only`. Tiêu chí: tương quan
+  ≥ 0,9 và lệch trung bình dưới 10% ở các khoảng có đủ dòng. Đây là bằng chứng chính cho hội đồng rằng model nhận ra Tết
+  và khuyến mãi, thay vì chỉ có điểm số.
+- Biểu đồ PNG (cần `matplotlib`, chỉ dev): đường hiệu ứng, độ quan trọng, độ phủ khoảng dự báo.
+
+### 3.6 Artifact v2 và `Predictor`
+
+- `artifacts/models/v2-<id>/`: `model.txt`, `calibration.json`, `metadata.json` (phiên bản và hash lược đồ đặc trưng, tên
+  đặc trưng, cột categorical, hằng số baseline, objective và tham số, seed và cấu hình các thế giới, checksum bảng dữ liệu,
+  khoảng thời gian huấn luyện, phiên bản `lightgbm` và `numpy`, `dataset_kind: "synthetic-v3"`) và `report.json`.
+- `abcml/model/artifact.py`: ghi và đọc có kiểm tra checksum, hash lược đồ và phiên bản; từ chối artifact không khớp.
+- `abcml/model/predictor.py`: `Predictor.forecast(batch)` trả dự báo theo ngày, tổng 7/14/28 ngày, các đoạn 1–7 / 8–14 /
+  15–28 và phân vị; chỉ phụ thuộc `numpy` và `lightgbm` (cùng loại với service hiện tại). Dùng đường `compute_features`
+  của Giai đoạn 2 nên huấn luyện và service giữ nguyên tính khớp.
+
+### 3.7 Cấu trúc mã
+
+- `abcml/training/worlds.py` (vai trò seed, cấu hình sinh, kiểm tra), `data.py` (ghép bảng train/validation/calibration
+  từ danh sách thế giới, chọn dòng hợp lệ, giải phóng bộ nhớ), `train.py`, `tune.py`, `calibrate.py`, `explain.py`, `report.py`.
+- `abcml/model/artifact.py`, `abcml/model/predictor.py`.
+- CLI `python -m abcml.training --stage worlds | compare | tune | train | calibrate | explain | package`; mỗi giai đoạn
+  ghi vào thư mục mới, không ghi đè.
+- Dependency dev mới: `optuna`, `matplotlib` trong `requirements-dev.txt`. Service chỉ cần `lightgbm` và `numpy` như hiện nay.
+
+### 3.8 Kiểm thử
+
+1. Vai trò seed: không giao nhau; mã huấn luyện từ chối seed test; cấu hình sinh tất định theo seed.
+2. Huấn luyện tất định: cùng dữ liệu và seed cho văn bản model giống hệt (dữ liệu nhỏ).
+3. Artifact: ghi rồi đọc lại cho dự báo giống hệt từng bit; sửa file thì bị từ chối; hash lược đồ lệch thì bị từ chối.
+4. Khớp đường: dự báo từ bảng huấn luyện bằng dự báo từ `Predictor` với dữ liệu kiểu payload ở các mẫu ngẫu nhiên.
+5. Tính hợp lệ: dự báo không âm; ngày đóng cửa bằng 0; tổng 7 ≤ 14 ≤ 28; phân vị tăng dần và tăng theo `ŷ`;
+   tăng mức giảm giá không làm giảm dự báo khi bật ràng buộc đơn điệu.
+6. Hiệu chuẩn: trên dữ liệu Poisson giả biết trước phân phối, độ phủ P10–P90 gần 80%.
+7. Hiệu năng: dự báo 200 SKU × 28 ngày dưới 1 giây (đo, không đưa vào test cứng).
+
+### 3.9 Tiêu chí hoàn thành
+
+Trên thế giới validation (năm 2025), với model cuối cùng:
+
+1. WAPE 7 ngày ở cửa sổ dịch chuyển (≥ 25%) thấp hơn `mean_28` ít nhất 15%; ở cửa sổ ổn định không tệ hơn quá 2%;
+   Poisson deviance tốt hơn bản "chỉ baseline".
+2. Độ phủ khoảng P10–P90 trên thế giới validation (không dùng khi hiệu chuẩn) nằm trong 78–82% cho cả ba cửa sổ,
+   và trong ±5 điểm phần trăm ở nhóm con có ít nhất 500 cửa sổ.
+3. Đường hiệu ứng Tết và khuyến mãi đạt tiêu chí 3.5.
+4. Artifact qua test 3.8 và `Predictor` khớp đường huấn luyện.
+5. Báo cáo ghi rõ biến thể được chọn, kết quả so sánh, các lượt Optuna và thời gian chạy.
+
+### 3.10 Thứ tự thực hiện và ngân sách
+
+1. `worlds.py`, sinh 8 + 2 + 2 thế giới còn lại (train, validation, calibration; thế giới test sinh nhưng khóa) và đo bộ nhớ
+   (khoảng 1,5 giây mỗi thế giới để sinh, khoảng 4 giây để dựng bảng).
+2. `data.py` và so sánh bốn biến thể (vài phút mỗi biến thể).
+3. Tune (ước lượng 20–30 phút) và huấn luyện cuối cùng (ước lượng 5–15 phút).
+4. Hiệu chuẩn khoảng dự báo và kiểm tra độ phủ.
+5. SHAP, đường hiệu ứng và biểu đồ.
+6. Artifact, `Predictor`, test; cập nhật tài liệu và README.
+
+### 3.11 Rủi ro
+
+- **Học thuộc giả định của simulator:** giảm bằng cách trộn nhiều thế giới và `effect_scale`; đo bằng thế giới test lệch
+  giả định ở Giai đoạn 4. Điểm số tốt trên mô phỏng vẫn không phải bằng chứng về cửa hàng thật.
+- **Validation bị tối ưu quá mức bởi 40 lượt tune:** vì vậy test dùng thế giới riêng, khóa đến Giai đoạn 4.
+- **Khoảng dự báo phụ thuộc mức nhiễu của simulator** (NB, k khoảng 5). Giai đoạn 5 cần hiệu chuẩn lại bằng backtest của cửa
+  hàng khi có dữ liệu; artifact lưu bảng hiệu chuẩn tách riêng để thay được.
+- **Nhãn bị cắt ngọn:** hiệu chuẩn chỉ dùng cửa sổ không hết hàng, nên khoảng có thể hẹp hơn thực tế ở SKU hay hết hàng.
+- **Tái lập:** LightGBM chỉ tất định khi cùng phiên bản, cùng số luồng; ghi lại trong metadata.
