@@ -39,6 +39,28 @@ def _wape(forecast: np.ndarray, actual: np.ndarray) -> float | None:
     return float(np.abs(forecast - actual).sum() / total) if total > 0 else None
 
 
+def known_factors(ds: SimDataset) -> np.ndarray:
+    """Oracle product of the factors a forecaster with the calendar and promotion plan could know."""
+    return ds["oracle_weekday"] * ds["oracle_season"] * ds["oracle_calendar"] * ds["oracle_promo"] \
+        * ds["store_open"][None, :]
+
+
+def _shift(known_past: np.ndarray, clean_past: np.ndarray, known_future: np.ndarray) -> np.ndarray:
+    """|log change| of the known factors between the clean history days and the forecast days."""
+    past = (known_past * clean_past).sum(axis=1) / np.maximum(clean_past.sum(axis=1), 1)
+    future = known_future.sum(axis=1) / known_future.shape[1]
+    return np.abs(np.log(np.maximum(future, 1e-9) / np.maximum(past, 1e-9)))
+
+
+def window_shift(ds: SimDataset, sku: np.ndarray, origin: np.ndarray, horizon: int = 7, history: int = 28) -> np.ndarray:
+    """Shift of each (sku, origin) window; used to group evaluation windows into stable and shifted."""
+    known, clean = known_factors(ds), ~ds["stockout"] & ds["listed"]
+    rows = np.asarray(sku)[:, None]
+    past = np.asarray(origin)[:, None] + np.arange(-history, 0)[None, :]
+    future = np.asarray(origin)[:, None] + np.arange(horizon)[None, :]
+    return _shift(known[rows, past], clean[rows, past], known[rows, future])
+
+
 def headroom(ds: SimDataset, horizon: int = 7, stride: int = 7, history: int = 28, min_clean: int = 14) -> dict:
     """Compare mean_28 with a forecaster that knows the future calendar, promotions and closures.
 
@@ -50,8 +72,7 @@ def headroom(ds: SimDataset, horizon: int = 7, stride: int = 7, history: int = 2
     """
     units, rate = ds["units_sold"].astype(float), ds["oracle_rate"].astype(float)
     listed, stockout = ds["listed"], ds["stockout"]
-    known = ds["oracle_weekday"] * ds["oracle_season"] * ds["oracle_calendar"] * ds["oracle_promo"] \
-        * ds["store_open"][None, :]
+    known = known_factors(ds)
     clean = ~stockout & listed
     rows = []
     for origin in range(history, units.shape[1] - horizon + 1, stride):
@@ -63,8 +84,7 @@ def headroom(ds: SimDataset, horizon: int = 7, stride: int = 7, history: int = 2
         known_past = (known[:, past] * clean_past).sum(axis=1)
         known_future = known[:, future].sum(axis=1)
         oracle = np.where(known_past > 0, clean_units / np.maximum(known_past, 1e-9), 0) * known_future
-        shift = np.abs(np.log(np.maximum(known_future / horizon, 1e-9)
-                              / np.maximum(known_past / np.maximum(clean_count, 1), 1e-9)))
+        shift = _shift(known[:, past], clean_past, known[:, future])
         usable = (clean_count >= min_clean) & listed[:, past].all(axis=1) & listed[:, future].all(axis=1) \
             & ~stockout[:, future].any(axis=1)
         rows.append(np.column_stack([

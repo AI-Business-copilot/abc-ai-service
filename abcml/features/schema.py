@@ -1,0 +1,87 @@
+"""Feature schema: names, groups, constants and a hash that artifacts must match."""
+
+import hashlib
+import json
+
+from abcml import vn_calendar
+
+SCHEMA_VERSION = "features-v1"
+HORIZON = 28  # days forecast after the origin
+HISTORY_DAYS = 400  # fixed window; shorter histories are left-padded as "not listed"
+MIN_HISTORY = 28  # minimum listed days before an origin, same as the service
+MIN_CLEAN = 3  # clean days needed before a window mean is trusted
+PRIOR_RATE = 0.5  # units/day pseudo-observation that keeps baselines positive
+PRIOR_DAYS = 3
+EVENT_CLIP = 45  # event offsets beyond this many days are missing
+CLOSURE_CAP = 30
+MAX_DAYS_LISTED = 730
+
+CATEGORY_NAMES = (
+    "ao_thun", "ao_khoac", "quan_jean", "vay_dam", "phu_kien", "cham_soc_da", "trang_diem", "nuoc_hoa_qua_tang",
+)
+SECTOR_NAMES = ("fashion", "cosmetics")
+UNKNOWN_CATEGORY = len(CATEGORY_NAMES)
+UNKNOWN_SECTOR = len(SECTOR_NAMES)
+
+CALENDAR_COLUMNS = (
+    "weekday", "is_weekend", "day_of_month", "days_to_month_end", "month", "day_of_year",
+    "is_public_holiday", "is_salary_window",
+)
+EVENT_COLUMNS = tuple(f"event_offset_{name}" for name in vn_calendar.EVENT_IDS)
+
+FEATURE_GROUPS = {
+    "level": (
+        "mean_7", "mean_14", "mean_28", "mean_56", "clean_count_28", "std_28", "active_share_28",
+        "days_since_sale", "trend_7_28", "trend_14_56", "stockout_share_28", "days_since_stockout",
+        "baseline_all", "baseline_nonpromo", "baseline_count", "nonpromo_count",
+    ),
+    "weekday": ("same_weekday_mean_8w", "weekday_ratio_hist", "same_weekday_count"),
+    "promo_hist": (
+        "hist_promo_share_28", "hist_mean_discount_28", "promo_uplift_112", "promo_uplift_n",
+        "hist_discount_on_promo_112",
+    ),
+    "static": ("category_id", "sector_id", "days_listed"),
+    "yearly": ("lag364_mean_7", "lag364_level", "lag364_ratio"),
+    "calendar": ("horizon_step",) + CALENDAR_COLUMNS,
+    "event": EVENT_COLUMNS,
+    "closure": ("days_since_closed", "days_until_closed"),
+    "promo_future": (
+        "discount", "promo_run_length", "promo_days_left", "days_since_promo_end", "last_promo_depth",
+        "days_to_next_promo", "next_promo_depth", "mean_discount_horizon",
+    ),
+}
+# Groups computed from information known about the forecast window itself.
+FUTURE_GROUPS = ("calendar", "event", "closure", "promo_future")
+FEATURE_NAMES = tuple(name for names in FEATURE_GROUPS.values() for name in names)
+CATEGORICAL_FEATURES = ("category_id", "sector_id")
+NEVER_MISSING = (
+    "baseline_all", "baseline_nonpromo", "baseline_count", "nonpromo_count", "clean_count_28",
+    "days_since_sale", "days_since_stockout", "stockout_share_28", "hist_promo_share_28", "hist_mean_discount_28",
+    "promo_uplift_n", "same_weekday_count", "category_id", "sector_id", "days_listed",
+    "days_since_closed", "days_until_closed", "discount", "promo_run_length", "promo_days_left",
+    "mean_discount_horizon",
+) + FEATURE_GROUPS["calendar"]
+
+if len(set(FEATURE_NAMES)) != len(FEATURE_NAMES):
+    raise RuntimeError("duplicate feature names")
+
+
+def columns(*groups: str) -> list:
+    """Column indices of the given groups, in schema order."""
+    selected = {name for group in groups for name in FEATURE_GROUPS[group]}
+    return [index for index, name in enumerate(FEATURE_NAMES) if name in selected]
+
+
+def without(*groups: str) -> list:
+    """Column indices of every feature not in the given groups."""
+    dropped = {name for group in groups for name in FEATURE_GROUPS[group]}
+    return [index for index, name in enumerate(FEATURE_NAMES) if name not in dropped]
+
+
+def schema_hash() -> str:
+    payload = {
+        "version": SCHEMA_VERSION, "groups": {key: list(value) for key, value in FEATURE_GROUPS.items()},
+        "constants": [HORIZON, HISTORY_DAYS, MIN_HISTORY, MIN_CLEAN, PRIOR_RATE, PRIOR_DAYS, EVENT_CLIP,
+                      CLOSURE_CAP, MAX_DAYS_LISTED], "categories": list(CATEGORY_NAMES),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()

@@ -18,6 +18,8 @@ tại cửa hàng thật.
 | `abcml/vn_calendar.py` | Lịch Việt Nam (Tết, lễ, ngày đôi, Black Friday, ngày lương), chỉ dùng thư viện chuẩn |
 | `abcml/lunar_table.py` | Bảng ngày âm lịch 2018–2029, sinh bởi `tools/build_lunar_table.py` |
 | `abcml/simulator/` | Simulator v3: nhu cầu có cấu trúc, khuyến mãi, hết hàng; xem bên dưới |
+| `abcml/features/` | Đặc trưng v1 (74 cột: lịch sử + tương lai đã biết), bộ dựng bảng, chia tập; xem bên dưới |
+| `tools/` | `build_lunar_table.py` (bảng âm lịch), `signal_check.py` (kiểm tra tín hiệu đặc trưng) |
 | `tests/` | Test cho các thành phần trên |
 | `legacy/` | Nghiên cứu hướng cũ (H&M, REES46, Favorita, sparse, audit...), chỉ lưu trữ, không bảo trì |
 | `data/`, `artifacts/` | Đầu ra cục bộ, không đưa lên Git |
@@ -53,6 +55,28 @@ và `diagnostics.json`. Các tham số chính: `--world-jitter` (ngẫu nhiên h
 đóng cửa. Với seed 42, trên cửa sổ 7 ngày mà yếu tố biết trước thay đổi ít nhất 25%, WAPE giảm từ
 49,8% xuống 37,6% (so với nhu cầu kỳ vọng không nhiễu: 40,3% xuống 18,7%); ở cửa sổ ổn định gần như
 không có lợi thế (0,6%). Đây là giới hạn trên mà model dùng đặc trưng tương lai có thể đạt được.
+
+## Đặc trưng v1
+
+Mỗi dòng là (SKU, mốc dự báo, bước h = 1..28); nhãn là số bán của ngày đích trên các ngày đã niêm yết, mở cửa và
+không hết hàng. Đặc trưng gồm lịch sử trước mốc (mức bán ngày sạch, hồ sơ thứ, độ co giãn khuyến mãi của SKU,
+cùng kỳ năm trước) và thông tin biết trước của 28 ngày dự báo (lịch Việt Nam, 25 độ lệch sự kiện, ngày đóng cửa,
+kế hoạch khuyến mãi). `abcml.features.compute_features` là điểm vào duy nhất cho cả huấn luyện lẫn service;
+`batch_from_payload` dựng đầu vào từ dữ liệu kiểu service. Chi tiết và quyết định thiết kế: [docs/roadmap.md](docs/roadmap.md).
+
+```powershell
+.\.venv\Scripts\python.exe -m abcml.features --dataset data\sim-v3-seed42 --out data\features-v1-seed42 --stride 14
+.\.venv\Scripts\python.exe -m tools.signal_check --dataset data\sim-v3-seed42
+```
+
+Thư mục đích phải chưa tồn tại. Thêm `--from-date` và `--to-date` để dựng bảng đánh giá (ví dụ `--stride 7`
+cho năm 2025), truyền nhiều `--dataset` để gộp nhiều thế giới (mỗi dòng có `world_id`). Khối `eval_*` (nhu cầu
+ẩn) chỉ dùng để đánh giá, không phải đặc trưng. Chia tập mặc định (`abcml.features.split`): train đến hết 2024,
+validation 2025, test 2026, 20% sản phẩm theo hash giữ riêng làm "SKU chưa thấy".
+
+Kiểm tra tín hiệu với seed 42 (LightGBM mặc định, chưa tối ưu): ở cửa sổ 7 ngày của 2025 mà yếu tố biết trước thay
+đổi ít nhất 25%, WAPE giảm từ 51,3% (`mean_28`) xuống 41,0%; ở cửa sổ ổn định là 42,5% xuống 40,9%. Bản bỏ đặc trưng
+tương lai không thắng được `mean_28`. Đây chỉ là kiểm tra đặc trưng, không phải đánh giá chất lượng.
 
 ## Chạy service (model v1)
 
