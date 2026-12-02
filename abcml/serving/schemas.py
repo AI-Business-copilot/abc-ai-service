@@ -1,8 +1,9 @@
 """Request schema of the v2 forecast API."""
 
 from datetime import date
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from abcml.features import schema
 
@@ -48,3 +49,23 @@ class RequestV2(BaseModel):
     min_series_days: StrictInt = Field(default=28, ge=28, le=MAX_HISTORY_DAYS)
     calibration: CalibrationInput | None = None
     variants: list[VariantV2] = Field(min_length=1, max_length=MAX_VARIANTS)
+
+
+class PriceResponseRequest(BaseModel):
+    """What would sales be if the whole period were sold at each of these discounts? One variant, same history as predict.
+
+    The period starts at as_of + 2 (plan index 1): the backend's as_of is yesterday, so this is tomorrow."""
+
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1, max_length=100)
+    as_of: date
+    days: Literal[7, 14, 28]
+    discounts: list[float] = Field(min_length=1, max_length=12)
+    variant: VariantV2
+
+    @field_validator("discounts")
+    @classmethod
+    def _valid_discounts(cls, values: list[float]) -> list[float]:
+        if any(value < 0 or value > MAX_DISCOUNT for value in values) or len(set(values)) != len(values):
+            raise ValueError("discounts must be distinct values in [0, 0.9]")
+        return values

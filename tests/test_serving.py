@@ -14,7 +14,7 @@ from abcml.features import builder, schema, series
 from abcml.model.calibration import WINDOWS, Calibration
 from abcml.serving import app as v2_api
 from abcml.serving.engine import Engine, EngineConfig, events_in_window
-from abcml.serving.schemas import RequestV2
+from abcml.serving.schemas import PriceResponseRequest, RequestV2
 from abcml.simulator import SimConfig, generate
 from abcml.training import data, evaluate, train
 
@@ -155,6 +155,45 @@ class EngineTests(unittest.TestCase):
         result = Engine(self.engine.predictor, EngineConfig(), "on").run(RequestV2.model_validate(body))["results"][0]
         self.assertEqual((result["model"], result["selection_reason"], result["confidence"]), ("MEAN_28", "LOW_VOLUME", "LOW"))
         self.assertEqual(self.engine.run(RequestV2.model_validate(body))["results"][0]["selection_reason"], "MODEL")
+
+    def test_price_response_is_monotone_clipped_and_falls_back_for_thin_series(self):
+        sku = self.skus[0]
+
+        def request(item, discounts, days=14):
+            as_of = date.fromisoformat(str(self.ds["dates"][self.origin - 1])).isoformat()
+            return PriceResponseRequest.model_validate({"request_id": "p", "as_of": as_of, "days": days, "discounts": discounts, "variant": item})
+
+        item = payload(self.ds, sku, self.origin, mutate=lambda row: [day.update(discount=0.0) for day in row["plan"]])
+        out = self.engine.price_response(request(item, [0.1, 0.2, 0.3, 0.6]))
+        self.assertEqual((out["status"], out["model"], out["selection_reason"]), ("OK", "LIGHTGBM_V2", "MODEL"))
+        levels = {entry["discount"]: entry for entry in out["levels"]}
+        self.assertEqual(sorted(levels), [0.0, 0.1, 0.2, 0.3, 0.6])
+        self.assertAlmostEqual(levels[0.0]["uplift"], 0.0)
+        units = [levels[key]["units"] for key in sorted(levels)]
+        self.assertEqual(units, sorted(units))  # the discount constraint keeps sales non-decreasing in the discount
+        self.assertGreater(levels[0.3]["units"], levels[0.0]["units"])
+        at_limit = {entry["discount"]: entry for entry in self.engine.price_response(request(item, [0.5]))["levels"]}
+        self.assertAlmostEqual(levels[0.6]["units"], at_limit[0.5]["units"])  # depth beyond the trained range is clipped
+        self.assertTrue(out["clipped"])
+        for entry in out["levels"]:
+            self.assertLessEqual(entry["low"], entry["units"] + 1e-9)
+            self.assertGreaterEqual(entry["high"], entry["units"] - 1e-9)
+        # a 28-day period reuses the last plan day for the 29th
+        self.assertEqual(self.engine.price_response(request(item, [0.2], 28))["status"], "OK")
+
+        thin = Engine(self.engine.predictor, EngineConfig(sparse_rate=1e6), "thin")
+        out = thin.price_response(request(item, [0.2]))
+        self.assertEqual((out["model"], out["selection_reason"]), ("MEAN_28", "LOW_VOLUME"))
+        levels = {entry["discount"]: entry for entry in out["levels"]}
+        self.assertGreater(levels[0.2]["units"], levels[0.0]["units"])
+        short = payload(self.ds, sku, self.origin, mutate=lambda row: row.update(history=row["history"][-10:]))
+        self.assertEqual(self.engine.price_response(request(short, [0.2]))["status"], "UNAVAILABLE")
+
+    def test_price_response_request_validation(self):
+        base = {"request_id": "p", "as_of": "2026-03-01", "days": 7, "discounts": [0.1], "variant": {"variant_id": "v", "history": [], "plan": []}}
+        for change in ({"days": 10}, {"discounts": []}, {"discounts": [0.1, 0.1]}, {"discounts": [1.0]}, {"discounts": [-0.1]}):
+            with self.assertRaises(Exception):
+                PriceResponseRequest.model_validate({**base, **change})
 
     def test_backtest_gate_switches_to_the_baseline(self):
         items = [payload(self.ds, sku, self.origin) for sku in self.skus]

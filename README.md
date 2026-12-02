@@ -172,6 +172,8 @@ là hệ số mức theo cửa hàng. Kết quả mỗi SKU: `status` (`OK`, `IN
 `selection_reason`, `daily` 28 ngày, `totals`, `quantiles` (d7/d14/d28, P05–P95), `confidence`, `backtest`, `drivers` (khuyến mãi, sự kiện, nghỉ),
 `events`, `next_day_forecast`. Ngày dự báo ngoài 2019–2028 dùng `MEAN_28`.
 
+`POST /v2/forecasts:price-response` (cùng token) nhận một biến thể như trên cộng `days` (7, 14 hoặc 28) và `discounts` (tối đa 12 mức trong [0; 0,9]); trả số bán kỳ vọng và khoảng P10–P90 nếu cả kỳ (bắt đầu ở `as_of + 2`) giảm giá đồng đều ở từng mức, cùng mức tăng so với không giảm. Mức trên 0,5 bị tính như 0,5; model chỉ thấy khuyến mãi từ 10% khi huấn luyện nên không dùng cho mức nhỏ hơn. Đây là mức tăng điển hình, chưa riêng cho từng SKU (xem `abc-backend/docs/ai-insights.md`).
+
 ### API v1 (model cũ)
 
 - `POST /v1/forecasts:predict` cần header `X-Forecast-Token`; truyền `request_id`, `as_of` và tối đa

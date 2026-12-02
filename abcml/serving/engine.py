@@ -1,6 +1,6 @@
 """Forecast engine of the v2 API: model forecast, per-series backtest, fallback, confidence and explanations."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 import numpy as np
@@ -201,6 +201,60 @@ class Engine:
         high, medium = self.config.confidence_cuts
         level = "HIGH" if width <= high else "MEDIUM" if width <= medium else "LOW"
         return level
+
+    # ------------------------------------------------------------------ price response
+    def price_response(self, request) -> dict:
+        """Expected units over the period starting at plan index 1 for each discount applied to every day of it.
+
+        The model gives the shape (how much sales change with the discount); when the series is too thin for the model
+        to be trusted on its own, its relative change is applied to the mean_28 level instead.
+        """
+        as_of, horizon = request.as_of, schema.HORIZON
+        head = {"request_id": request.request_id, "as_of": as_of.isoformat(), "api_version": "v2",
+                "model_version": self.model_version, "days": request.days}
+        if not self._supported(as_of):
+            return {**head, "status": "UNAVAILABLE", "reason": "CALENDAR_UNSUPPORTED"}
+        prepared = self._prepare(request.variant, as_of, 28)
+        if "result" in prepared:
+            outcome = prepared["result"]
+            return {**head, "status": "UNAVAILABLE", "reason": outcome.get("reason") or "INVALID_HISTORY"}
+        batch, history = prepared["batch"], prepared["history"]
+        start = 1
+        end = min(start + request.days, horizon)
+        beyond = start + request.days - end  # days after the 28-day plan reuse its last day, like next_day_forecast
+        levels = sorted(set(request.discounts) | {0.0})
+        applied = [min(level, MAX_TRAINED_DISCOUNT) for level in levels]
+        variants = []
+        for rate in applied:
+            discount = batch.future_discount.copy()
+            discount[:, start:end] = rate
+            variants.append(replace(batch, future_discount=discount))
+        stacked = stack_batches(variants)
+        _, daily = self.predictor.daily(stacked)
+        model_total = daily[:, start:end].sum(axis=1) + daily[:, horizon - 1] * beyond
+        zero = levels.index(0.0)
+        reference = history_rates(stack_batches([batch]))["mean_28"][0]
+        open_days = batch.future_open[0, start:end].sum() + batch.future_open[0, horizon - 1] * beyond
+        clean56 = sum(_clean(day) for day in history[-56:])
+        reason = "MODEL"
+        if clean56 < self.config.min_clean_56:
+            reason = "FEW_CLEAN_DAYS"
+        elif self.config.sparse_rate is not None and reference < self.config.sparse_rate:
+            reason = "LOW_VOLUME"
+        ratio = model_total / model_total[zero] if model_total[zero] > 0 else np.ones_like(model_total)
+        units = model_total if reason == "MODEL" else float(reference * open_days) * ratio
+        eventful = (np.array(applied) > 0) | bool((~batch.future_open[0, start:end]).any())
+        bands = np.zeros((len(levels), 2))
+        if self.predictor.calibration is not None:
+            matrix = self.predictor.calibration.quantiles(request.days, units, eventful)
+            lows, highs = self.predictor.calibration.levels.index(0.10), self.predictor.calibration.levels.index(0.90)
+            bands = np.stack([matrix[:, lows], matrix[:, highs]], axis=1)
+        return {
+            **head, "status": "OK", "model": MODEL_NAME if reason == "MODEL" else FALLBACK_NAME, "selection_reason": reason,
+            "clipped": bool(max(levels) > MAX_TRAINED_DISCOUNT), "series_days": len(history), "warnings": prepared["warnings"],
+            "levels": [{"discount": level, "units": float(units[i]), "uplift": float(ratio[i] - 1), "low": float(bands[i, 0]), "high": float(bands[i, 1])}
+                       for i, level in enumerate(levels)],
+        }
 
     # ------------------------------------------------------------------ main entry
     def run(self, request) -> dict:

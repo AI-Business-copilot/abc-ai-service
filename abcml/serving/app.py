@@ -10,7 +10,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 
 from abcml.model import artifact
 from abcml.serving.engine import Engine, EngineConfig
-from abcml.serving.schemas import RequestV2
+from abcml.serving.schemas import PriceResponseRequest, RequestV2
 
 logger = logging.getLogger("forecast.v2")
 router = APIRouter()
@@ -48,8 +48,7 @@ def health(app) -> dict:
     return {"ready": engine is not None, "model_version": engine.model_version if engine else None}
 
 
-@router.post("/v2/forecasts:predict")
-def predict(body: RequestV2, request: Request, x_forecast_token: str | None = Header(default=None)):
+def _authorised_engine(request: Request, x_forecast_token: str | None) -> Engine:
     token = os.environ.get("FORECAST_API_TOKEN")
     if not token:
         raise HTTPException(503, "Forecast service authentication is not configured")
@@ -58,6 +57,18 @@ def predict(body: RequestV2, request: Request, x_forecast_token: str | None = He
     engine = getattr(request.app.state, "engine_v2", None)
     if engine is None:
         raise HTTPException(503, "Forecast model v2 is unavailable")
+    return engine
+
+
+@router.post("/v2/forecasts:predict")
+def predict(body: RequestV2, request: Request, x_forecast_token: str | None = Header(default=None)):
+    engine = _authorised_engine(request, x_forecast_token)
     if len({item.variant_id for item in body.variants}) != len(body.variants):
         raise HTTPException(422, "Duplicate variant_id")
     return engine.run(body)
+
+
+@router.post("/v2/forecasts:price-response")
+def price_response(body: PriceResponseRequest, request: Request, x_forecast_token: str | None = Header(default=None)):
+    engine = _authorised_engine(request, x_forecast_token)
+    return engine.price_response(body)
