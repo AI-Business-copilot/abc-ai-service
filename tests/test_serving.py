@@ -153,7 +153,7 @@ class EngineTests(unittest.TestCase):
         body = {"request_id": "s", "as_of": "2026-03-01", "variants": [{
             "variant_id": "s", "history": history, "plan": [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]}]}
         result = Engine(self.engine.predictor, EngineConfig(), "on").run(RequestV2.model_validate(body))["results"][0]
-        self.assertEqual((result["model"], result["selection_reason"]), ("MEAN_28", "LOW_VOLUME"))
+        self.assertEqual((result["model"], result["selection_reason"], result["confidence"]), ("MEAN_28", "LOW_VOLUME", "LOW"))
         self.assertEqual(self.engine.run(RequestV2.model_validate(body))["results"][0]["selection_reason"], "MODEL")
 
     def test_backtest_gate_switches_to_the_baseline(self):

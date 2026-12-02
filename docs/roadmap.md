@@ -738,6 +738,11 @@ chỉ làm cho model chạy đúng với dữ liệu mà backend thực sự có
 Mở rộng `seed-ai-insights-demo.ts` bằng xuất từ simulator (`abc-ml/tools/export_demo_world.py` ghi JSON gồm khuyến mãi, đơn hàng, tồn kho, lịch đóng cửa): khoảng 20 SKU trong 6 tháng có Tết và khuyến mãi,
 để giao diện thể hiện được hiệu ứng. Đây là dữ liệu mô phỏng (chỉ ghi nhận ở tài liệu kỹ thuật, không gắn nhãn trên giao diện).
 
+**Đã làm (thay cho bản xuất từ simulator, đơn giản hơn):** `seed-ai-insights-demo.ts` thêm sản phẩm "Áo khoác gió nhẹ" có khuyến mãi quá khứ 25% và doanh số tăng gấp đôi, một khuyến mãi tương lai (nhóm Áo 20%, bắt đầu ngày mai) và đợt nghỉ kiểm kê; xem `abc-backend/docs/ai-insights.md`.
+Kết quả thật trên demo (v2, Postgres tạm): áo khoác M/L dự báo 7 ngày 21 / 33 sản phẩm, khuyến mãi làm 14 ngày tới tăng 32% / 39%, 2 ngày nghỉ làm 28 ngày giảm 7%; tồn an toàn lấy từ phân vị (`AUTO_QUANTILE_90PCT`).
+Xem giao diện bằng trình duyệt (trang xem trước dựng tạm, đã xóa) với đúng JSON backend trả: biểu đồ có đợt tăng bán cũ, đường dự báo tăng đúng ngày khuyến mãi và hạ về 0 ở ngày nghỉ; thẻ "Vì sao dự báo như vậy" và mục khai báo ngày nghỉ hiển thị đúng.
+Hai lỗi tìm ra nhờ bước này đã sửa: nhãn "≈ x/ngày" của từng đoạn ngày lấy đúng ngày đầu đoạn (sai khi đó là ngày nghỉ) nên đổi thành trung bình đoạn; SKU bị chuyển về `mean_28` với dự báo bằng 0 từng bị gắn độ tin cậy HIGH, nay luôn là LOW.
+
 ### 5.8 Kiểm thử
 
 1. Python: schema và giới hạn; khớp với `Predictor` ngoại tuyến (sai khác ≤ 1e-9); từng đường fallback; lịch ngoài phạm vi; backtest dựng tay; phản thực khuyến mãi tăng dự báo khi thêm giảm giá;
@@ -843,7 +848,7 @@ và ít xấu hơn ở ngưỡng cao, nhưng không tốt hơn chuyển hẳn �
 của model nên chỉ gần đúng (có cảnh báo `FALLBACK_INTERVALS_APPROXIMATE`), và tồn an toàn của nhóm này dùng `z·σ`. Chưa đo lại độ phủ và tỷ lệ đáp ứng riêng cho nhóm chuyển.
 
 **Chưa làm so với kế hoạch:** hiệu chỉnh tự động theo cửa hàng (`forecast-calibration.ts`, `forecast.autoCalibrate`; service và client đã nhận `calibration.scale`,
-mặc định 1); dữ liệu demo xuất từ simulator (5.7); xem lại giao diện bằng trình duyệt; thêm cờ `forecast.autoCalibrate` vào giao diện cài đặt;
+mặc định 1); xem lại giao diện qua trang chính có đăng nhập Supabase thật (đã xem chi tiết gợi ý nhập và hộp cài đặt qua trang xem trước dựng tạm); thêm cờ `forecast.autoCalibrate` vào giao diện cài đặt;
 đo 1.000 biến thể.
 
 **Tích hợp Postgres (đã làm sau nghiệm thu).** `abc-backend/scripts/test-ai-forecast-isolated.ps1 -PostgresBin <thư mục bin> [-ForecastApi v1|v2]` (mặc định `v2`) dựng Postgres 16 tạm (bản binaries zip của EDB,

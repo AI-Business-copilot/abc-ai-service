@@ -263,7 +263,7 @@ class Engine:
                     "next_day_forecast": {"status": "OK", "policy": "next-day-v1", "totals": {
                         "d7": float(sum(daily[1:8])), "d14": float(sum(daily[1:15])),
                         "d28": float(sum(daily[1:28]) + daily[27])}},
-                    "confidence": self._confidence(summary.get("quantiles"), summary["totals"]["d14"], bt),
+                    "confidence": self._confidence(summary.get("quantiles"), summary["totals"]["d14"], bt) if reasons[index] == "MODEL" else "LOW",
                     "backtest": bt,
                     "comparison": [
                         {"model": FALLBACK_NAME, "totals": {f"d{w}": float(baseline[index] * w) for w in WINDOWS},
