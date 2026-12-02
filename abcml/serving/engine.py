@@ -25,6 +25,7 @@ DRIVER_MIN_EFFECT = 0.03
 class EngineConfig:
     backtest_windows: int = 4
     gate_ratio: float | None = None  # fall back when model WAPE > ratio * mean_28 WAPE over enough windows
+    sparse_rate: float | None = 0.2  # units/day of mean_28 below which the series is too sparse for the model to beat it
     gate_min_windows: int = 3
     min_clean_28: int = 7
     min_clean_56: int = 14
@@ -230,6 +231,8 @@ class Engine:
                     reason = "CALENDAR_UNSUPPORTED"
                 elif clean56[index] < self.config.min_clean_56:
                     reason = "FEW_CLEAN_DAYS"
+                elif self.config.sparse_rate is not None and baseline[index] < self.config.sparse_rate:
+                    reason = "LOW_VOLUME"
                 elif (self.config.gate_ratio is not None and bt["count"] >= self.config.gate_min_windows
                       and bt["model"] and bt["mean_28"] and bt["model"]["wape"] is not None and bt["mean_28"]["wape"]
                       and bt["model"]["wape"] > self.config.gate_ratio * bt["mean_28"]["wape"]):

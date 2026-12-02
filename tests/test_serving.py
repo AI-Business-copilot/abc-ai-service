@@ -66,7 +66,7 @@ class EngineTests(unittest.TestCase):
     def setUpClass(cls):
         cls.ds = generate(SimConfig(products=16, variants_per_product=2, days=640, seed=9))
         frame = ft.build(cls.ds, 0, stride=14, seed=3)
-        cls.engine = build_engine(cls.ds, frame)
+        cls.engine = build_engine(cls.ds, frame, EngineConfig(sparse_rate=None))
         cls.view = builder.DatasetView(cls.ds)
         cls.origin = 520
         cls.skus = [int(s) for s in np.flatnonzero(cls.view.listed_before(cls.origin) >= 90)[:8]]
@@ -146,6 +146,15 @@ class EngineTests(unittest.TestCase):
 
         few = self.run_engine([payload(self.ds, sku, self.origin, mutate=mostly_out_of_stock)])["results"][0]
         self.assertEqual((few["model"], few["selection_reason"]), ("MEAN_28", "FEW_CLEAN_DAYS"))
+
+    def test_very_sparse_series_use_the_baseline_unless_the_threshold_is_off(self):
+        history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": 1 if i % 12 == 0 else 0, "stockout": False}
+                   for i in range(60)]
+        body = {"request_id": "s", "as_of": "2026-03-01", "variants": [{
+            "variant_id": "s", "history": history, "plan": [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]}]}
+        result = Engine(self.engine.predictor, EngineConfig(), "on").run(RequestV2.model_validate(body))["results"][0]
+        self.assertEqual((result["model"], result["selection_reason"]), ("MEAN_28", "LOW_VOLUME"))
+        self.assertEqual(self.engine.run(RequestV2.model_validate(body))["results"][0]["selection_reason"], "MODEL")
 
     def test_backtest_gate_switches_to_the_baseline(self):
         items = [payload(self.ds, sku, self.origin) for sku in self.skus]

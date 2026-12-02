@@ -826,6 +826,22 @@ là **không đạt**, và kết quả không dùng để chỉnh model. Ngoài 
 Ý nghĩa thực tế: với SKU bán dưới 0,5 đơn vị/ngày không nên kỳ vọng dự báo tốt hơn trung bình gần đây; khoảng dự báo (phủ đúng 80%) và chính sách nhập theo phân vị
 vẫn hữu ích. Ở nhóm ổn định (không có yếu tố biết trước) lợi ích chỉ 0,6% trên 29.667 cửa sổ: model không có lợi thế khi không có khuyến mãi, lễ hay ngày nghỉ.
 
+**Bổ sung sau nghiệm thu: chuyển SKU bán rất thưa về `mean_28` theo mức bán.** Luật `mean_28 < sparse_rate` (đơn vị/ngày, có sẵn lúc phục vụ),
+chọn trên validation và xác nhận trên stress (không mở lại `integration`, nên **tiêu chí 2a vẫn ghi là không đạt**; số dưới đây là thí nghiệm phát triển, WAPE 7 ngày toàn bộ SKU, qua API):
+
+| Ngưỡng | Chuyển | Validation | Stress |
+|---|---|---|---|
+| không chuyển | 0% | 40,9% | 41,5% |
+| 0,1 | 27% | 40,6% | 41,1% |
+| **0,2** | 38% | **40,7%** | **41,2%** |
+| 0,3 | 47% | 40,9% | 41,3% |
+| 0,5 | 60% | 41,5% | 41,8% |
+| 1,0 | 80% | 43,0% | 43,6% |
+
+Chỉ ngưỡng ≤ 0,2 có lợi, và nhỏ (khoảng 0,3 điểm); từ 0,5 trở lên làm xấu vì model vẫn tốt hơn ở phần lớn SKU đó. Trộn 50/50 thay cho chuyển hẳn cho kết quả tương đương ở ngưỡng thấp
+và ít xấu hơn ở ngưỡng cao, nhưng không tốt hơn chuyển hẳn ở 0,2. Đã áp dụng `sparse_rate = 0,2` (`serving.json`, `selection_reason = LOW_VOLUME`); khoảng dự báo của nhóm này lấy từ hiệu chuẩn
+của model nên chỉ gần đúng (có cảnh báo `FALLBACK_INTERVALS_APPROXIMATE`), và tồn an toàn của nhóm này dùng `z·σ`. Chưa đo lại độ phủ và tỷ lệ đáp ứng riêng cho nhóm chuyển.
+
 **Chưa làm so với kế hoạch:** hiệu chỉnh tự động theo cửa hàng (`forecast-calibration.ts`, `forecast.autoCalibrate`; service và client đã nhận `calibration.scale`,
 mặc định 1); dữ liệu demo xuất từ simulator (5.7); tích hợp Postgres và xem lại giao diện bằng trình duyệt; thêm cờ `forecast.autoCalibrate` vào giao diện cài đặt;
 đo 1.000 biến thể. `abc-backend/scripts/test-ai-forecast-isolated.ps1` nhận tham số `-ForecastApi` (mặc định `v1`, đúng luồng đã kiểm chứng; `v2` chưa chạy được ở đây).
