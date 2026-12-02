@@ -813,7 +813,7 @@ trước đó chạy khô cùng mã trên validation và stress (`integration-dr
 | 4 | Tỷ lệ đáp ứng cao hơn ≥ 3 điểm ở cùng tồn so với `mean_28` | +4,6 điểm (chính sách P90; P75 +5,6, P95 +3,8); dương ở cả 6 thế giới (411: +2,6) | Đạt |
 | 5 | Khớp | Service so với `Predictor` ngoại tuyến sai khác ≤ 1e-9 (test); hợp đồng Node↔Python: payload do Node dựng được service chấp nhận, phản hồi thật của service được bộ phân tích Node chấp nhận (`tests/test_node_contract.py`). Chưa có fixture payload "giống hệt từng byte" giữa hai ngôn ngữ | Đạt (diễn giải hẹp hơn kế hoạch) |
 | 6 | p95 ≤ 1,5 giây cho 200 biến thể | ≈ 1,05 giây (5 lần, `tools/smoke_v2.py`); chưa đo 1.000 biến thể (5 lô tuần tự, ước tính khoảng 5 giây) | Đạt |
-| 7 | Backend | Test unit và contract qua (trừ 1 test thông báo kiểm kê có sẵn lỗi, không liên quan); cờ `FORECAST_SERVICE_API=v1` quay lại; không migration. **Chưa chạy** tích hợp Postgres (máy không có Postgres) | Một phần |
+| 7 | Backend | Test unit và contract qua (trừ 1 test thông báo kiểm kê có sẵn lỗi, không liên quan); cờ `FORECAST_SERVICE_API=v1` quay lại (đã chạy luồng Postgres với cả v1 và v2); không migration. Luồng cô lập với Postgres 16 tạm (xem "Tích hợp Postgres" dưới) qua | Đạt |
 | 8 | Giao diện | Thẻ "Vì sao dự báo như vậy", đường dự báo từng ngày, cài đặt ngày nghỉ; test đơn vị. **Chưa xem lại bằng trình duyệt** với dữ liệu thật | Một phần |
 | 9 | Tài liệu | README, model card (mục 8), `abc-backend/docs/ai-insights.md` | Đạt |
 | 10 | Kỷ luật | `integration-access.json` ghi một lần; mọi lựa chọn dựa trên validation và stress | Đạt |
@@ -843,5 +843,11 @@ và ít xấu hơn ở ngưỡng cao, nhưng không tốt hơn chuyển hẳn �
 của model nên chỉ gần đúng (có cảnh báo `FALLBACK_INTERVALS_APPROXIMATE`), và tồn an toàn của nhóm này dùng `z·σ`. Chưa đo lại độ phủ và tỷ lệ đáp ứng riêng cho nhóm chuyển.
 
 **Chưa làm so với kế hoạch:** hiệu chỉnh tự động theo cửa hàng (`forecast-calibration.ts`, `forecast.autoCalibrate`; service và client đã nhận `calibration.scale`,
-mặc định 1); dữ liệu demo xuất từ simulator (5.7); tích hợp Postgres và xem lại giao diện bằng trình duyệt; thêm cờ `forecast.autoCalibrate` vào giao diện cài đặt;
-đo 1.000 biến thể. `abc-backend/scripts/test-ai-forecast-isolated.ps1` nhận tham số `-ForecastApi` (mặc định `v1`, đúng luồng đã kiểm chứng; `v2` chưa chạy được ở đây).
+mặc định 1); dữ liệu demo xuất từ simulator (5.7); xem lại giao diện bằng trình duyệt; thêm cờ `forecast.autoCalibrate` vào giao diện cài đặt;
+đo 1.000 biến thể.
+
+**Tích hợp Postgres (đã làm sau nghiệm thu).** `abc-backend/scripts/test-ai-forecast-isolated.ps1 -PostgresBin <thư mục bin> [-ForecastApi v1|v2]` (mặc định `v2`) dựng Postgres 16 tạm (bản binaries zip của EDB,
+không cài vào hệ thống), `prisma db push`, seed demo, chạy `ai-forecast.postgres*.test.cjs` rồi một lượt phân tích thật qua service Python và tạo PO nháp; dọn sạch sau đó. Cả `v1` và `v2` đều qua.
+Để làm được, đã sửa script (thêm `--confirm-demo-reset` mà seed yêu cầu), chạy `prisma generate` (client sinh ra cũ hơn schema; sau đó `tsc --noEmit` toàn backend không còn lỗi) và bổ sung
+khẳng định cho v2 trong `ai-forecast.postgres-flow.test.cjs`: tạo khuyến mãi 20% toàn cửa hàng (5 ngày) và 2 ngày nghỉ trong cơ sở dữ liệu; kết quả lưu có 28 ngày dự báo, phân vị, ngày nghỉ bằng 0,
+và driver `promotion` (+26,7% cho 14 ngày) và `closure` (−9,1%) từ chính truy vấn khuyến mãi và cài đặt của backend. Truy vấn snapshot mới (mức giảm giá lịch sử, danh mục) chạy đúng trên PostgreSQL.
