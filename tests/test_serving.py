@@ -156,6 +156,18 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((result["model"], result["selection_reason"], result["confidence"]), ("MEAN_28", "LOW_VOLUME", "LOW"))
         self.assertEqual(self.engine.run(RequestV2.model_validate(body))["results"][0]["selection_reason"], "MODEL")
 
+    def test_fallback_comparison_counts_the_closed_days_like_the_forecast(self):
+        history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": 1 if i % 12 == 0 else 0, "stockout": False}
+                   for i in range(60)]
+        plan = [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat(), "store_open": not 9 <= i <= 12} for i in range(H)]
+        body = {"request_id": "c", "as_of": "2026-03-01", "variants": [{"variant_id": "c", "history": history, "plan": plan}]}
+        result = Engine(self.engine.predictor, EngineConfig(), "on").run(RequestV2.model_validate(body))["results"][0]
+        self.assertEqual(result["model"], "MEAN_28")
+        same = next(entry for entry in result["comparison"] if entry["model"] == "MEAN_28")["totals"]
+        for window in ("d7", "d14", "d28"):
+            self.assertAlmostEqual(same[window], result["totals"][window])
+        self.assertLess(result["totals"]["d14"], result["totals"]["d28"] / 2)
+
     def test_price_response_is_monotone_clipped_and_falls_back_for_thin_series(self):
         sku = self.skus[0]
 
@@ -240,6 +252,46 @@ class EngineTests(unittest.TestCase):
         self.assertAlmostEqual(scaled["calibration_scale"], 1.2)
         clipped = self.run_engine([payload(self.ds, sku, self.origin, mutate=deep)])["results"][0]
         self.assertIn("PROMOTION_DEPTH_CLIPPED", clipped["warnings"])
+
+    def test_a_products_own_correction_applies_to_its_forecast_whichever_model_made_it(self):
+        sku = self.skus[0]
+
+        def own(factor):
+            return lambda item: item.update(calibration_scale=factor)
+
+        results = self.run_engine([
+            payload(self.ds, sku, self.origin),
+            payload(self.ds, sku, self.origin, mutate=lambda item: (own(1.3)(item), item.update(variant_id="up"))),
+            payload(self.ds, sku, self.origin, mutate=lambda item: (own(0.6)(item), item.update(variant_id="down"))),
+        ])["results"]
+        base, up, down = results
+        self.assertAlmostEqual(up["totals"]["d14"], base["totals"]["d14"] * 1.3)
+        self.assertAlmostEqual(down["totals"]["d28"], base["totals"]["d28"] * 0.6)
+        self.assertAlmostEqual(up["calibration_scale"], 1.3)
+        self.assertAlmostEqual(base["calibration_scale"], 1.0)
+        # The shop-level correction is only the default of the products that have none of their own.
+        mixed = self.run_engine([payload(self.ds, sku, self.origin), payload(self.ds, sku, self.origin, mutate=lambda item: (own(1.3)(item), item.update(variant_id="own")))],
+                                calibration={"scale": 1.1})["results"]
+        self.assertAlmostEqual(mixed[0]["calibration_scale"], 1.1)
+        self.assertAlmostEqual(mixed[1]["calibration_scale"], 1.3)
+        # The chosen model's line in the comparison always equals the final totals, which the backend checks.
+        for row in (up, down, *mixed):
+            chosen = next(entry for entry in row["comparison"] if entry["model"] == row["model"])
+            for window in ("d7", "d14", "d28"):
+                self.assertAlmostEqual(chosen["totals"][window], row["totals"][window])
+        # A product on the average-sales fallback is corrected too, and its line still matches.
+        history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": 1 if i % 12 == 0 else 0, "stockout": False}
+                   for i in range(60)]
+        plan = [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]
+        body = {"request_id": "f", "as_of": "2026-03-01", "variants": [
+            {"variant_id": "plain", "history": history, "plan": plan},
+            {"variant_id": "fixed", "history": history, "plan": plan, "calibration_scale": 1.4}]}
+        plain, fixed = Engine(self.engine.predictor, EngineConfig(), "on").run(RequestV2.model_validate(body))["results"]
+        self.assertEqual(fixed["model"], "MEAN_28")
+        self.assertAlmostEqual(fixed["totals"]["d28"], plain["totals"]["d28"] * 1.4)
+        self.assertAlmostEqual(fixed["calibration_scale"], 1.4)
+        line = next(entry for entry in fixed["comparison"] if entry["model"] == "MEAN_28")
+        self.assertAlmostEqual(line["totals"]["d28"], fixed["totals"]["d28"])
 
     def test_next_day_forecast_and_events(self):
         result = self.run_engine([payload(self.ds, self.skus[0], self.origin)])["results"][0]

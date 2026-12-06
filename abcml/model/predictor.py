@@ -44,9 +44,10 @@ class Predictor:
         daily = self.rates(features.reshape(skus * horizon, -1), np.repeat(baseline, horizon))
         return features, daily.reshape(skus, horizon) * batch.future_open
 
-    def summarize(self, daily: np.ndarray, batch: SeriesBatch, scale: float = 1.0) -> list:
-        """Totals, segments and calibrated quantiles of daily forecasts; `scale` is a level correction."""
-        daily = daily * scale
+    def summarize(self, daily: np.ndarray, batch: SeriesBatch, scale=1.0) -> list:
+        """Totals, segments and calibrated quantiles of daily forecasts; `scale` is a level correction, one for all or one per series."""
+        factor = np.asarray(scale, dtype=float)
+        daily = daily * (factor[:, None] if factor.ndim else factor)
         quantiles = {}
         if self.calibration is not None:
             for window in WINDOWS:

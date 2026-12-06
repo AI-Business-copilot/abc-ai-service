@@ -35,6 +35,8 @@ class VariantV2(BaseModel):
     age_days: int | None = Field(default=None, ge=0, le=100_000)  # true age when the history window is shorter
     history: list[HistoryDay] = Field(max_length=MAX_HISTORY_DAYS)
     plan: list[PlanDay] = Field(min_length=schema.HORIZON, max_length=schema.HORIZON)
+    # Level correction of this product learned from its own past forecasts; applies to whichever forecast is given.
+    calibration_scale: float | None = Field(default=None, ge=0.5, le=1.5)
 
 
 class CalibrationInput(BaseModel):

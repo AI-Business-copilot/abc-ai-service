@@ -294,11 +294,11 @@ class Engine:
                 reasons.append(reason)
             use_model = np.array([reason == "MODEL" for reason in reasons])
             chosen = np.where(use_model[:, None], daily_model, daily_fallback)
-            summaries = self.predictor.summarize(chosen, stacked)
-            # The level correction only applies to model forecasts.
-            if scale != 1.0 and use_model.any():
-                scaled = self.predictor.summarize(daily_model, stacked, scale)
-                summaries = [scaled[i] if use_model[i] else summaries[i] for i in range(len(prepared))]
+            # A product's own correction applies to whichever forecast it gets; the shop-level one only to model forecasts.
+            scales = np.array([
+                item["variant"].calibration_scale if item["variant"].calibration_scale is not None else (scale if use_model[index] else 1.0)
+                for index, item in enumerate(prepared)])
+            summaries = self.predictor.summarize(chosen, stacked, scales)
             drivers = [[] for _ in prepared]
             if supported and use_model.any():
                 drivers = self._drivers(stacked, features, daily_model)
@@ -320,14 +320,14 @@ class Engine:
                     "confidence": self._confidence(summary.get("quantiles"), summary["totals"]["d14"], bt) if reasons[index] == "MODEL" else "LOW",
                     "backtest": bt,
                     "comparison": [
-                        {"model": FALLBACK_NAME, "totals": {f"d{w}": float(baseline[index] * w) for w in WINDOWS},
+                        {"model": FALLBACK_NAME, "totals": {f"d{w}": float(daily_fallback[index, :w].sum() * (1.0 if reasons[index] == "MODEL" else scales[index])) for w in WINDOWS},
                          "count": bt["count"], **(bt["mean_28"] or {"mae": None, "wape": None, "bias": None})},
-                        {"model": MODEL_NAME, "totals": {f"d{w}": float(sum(daily_model[index, :w]) * (scale if reasons[index] == "MODEL" else 1)) for w in WINDOWS},
+                        {"model": MODEL_NAME, "totals": {f"d{w}": float(sum(daily_model[index, :w]) * (scales[index] if reasons[index] == "MODEL" else 1)) for w in WINDOWS},
                          "count": bt["count"], **(bt["model"] or {"mae": None, "wape": None, "bias": None})}],
                     "drivers": drivers[index] if reasons[index] == "MODEL" else [], "events": events_in_window(as_of + timedelta(days=1)),
                     "active_share": sum(day.units_sold > 0 for day in recent) / len(recent),
                     "stockout_share": sum(day.stockout is True for day in recent) / len(recent),
-                    "calibration_scale": scale if reasons[index] == "MODEL" else 1.0,
+                    "calibration_scale": float(scales[index]),
                     "warnings": warnings,
                 }
         return {"request_id": request.request_id, "as_of": as_of.isoformat(), "api_version": "v2",
