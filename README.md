@@ -193,3 +193,27 @@ Huấn luyện lại model v1 (chỉ để tái tạo, đã được thay bằng
 ```
 
 Tài liệu và kết quả của hướng nghiên cứu cũ nằm ở [legacy/README.md](legacy/README.md).
+
+## Deploy service tách khỏi backend (Hugging Face Spaces)
+
+Backend gọi service qua `FORECAST_RESEARCH_URL`: `http://127.0.0.1:8001` khi chạy chung máy, hoặc một địa chỉ
+`https://` khi service đặt ở nơi khác. Token chỉ được gửi qua HTTPS.
+
+1. Tạo thư mục deploy (code, hai model đang dùng, `Dockerfile`):
+   `.\.venv\Scripts\python.exe tools\build_hf_space.py` → `dist\hf-space` (~14 MB).
+2. Trên huggingface.co: **New Space**, SDK **Docker**, chế độ **Public**. Space Private bắt request phải có token
+   Hugging Face, mà backend không gửi token này.
+3. Trong Space, vào **Settings → Variables and secrets** và thêm secret `FORECAST_API_TOKEN` (một chuỗi ngẫu nhiên dài,
+   chỉ gồm chữ, số, `_`, `-`).
+4. Tải lên:
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install -U huggingface_hub
+   .\.venv\Scripts\hf.exe auth login        # token loại Write
+   .\.venv\Scripts\hf.exe upload <owner>/<space> dist\hf-space . --repo-type space
+   ```
+5. Đợi Space build xong, rồi mở `https://<owner>-<space>.hf.space/health`. Kết quả phải có `"ready": true` ở cả hai model.
+6. Ở backend, đặt `FORECAST_RESEARCH_URL=https://<owner>-<space>.hf.space` và `FORECAST_RESEARCH_TOKEN` trùng với secret
+   ở bước 3.
+
+Space miễn phí sẽ ngủ sau 48 giờ không có request. Trước khi demo, mở `/health` để đánh thức nó. Khi model thay đổi,
+chạy lại bước 1 và bước 4.
