@@ -1,5 +1,5 @@
-# The forecast service as one container (Hugging Face Spaces, Render, a VPS...). The models are copied in, so build
-# from a folder that has them: tools/build_hf_space.py makes one. Set FORECAST_API_TOKEN as a secret of the host.
+# The forecast service as one container (Render, a VPS...). The models are copied in, so build from a folder that
+# has them: tools/build_deploy.py makes one. Set FORECAST_API_TOKEN as a secret of the host.
 FROM python:3.12-slim
 
 # LightGBM needs OpenMP.
