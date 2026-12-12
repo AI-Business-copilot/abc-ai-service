@@ -80,5 +80,35 @@ class CalendarRuleTests(unittest.TestCase):
         self.assertTrue((rates >= 0).all())
 
 
+class LevelBaselineTests(unittest.TestCase):
+    @staticmethod
+    def batch(units, discount=None):
+        from datetime import date, timedelta
+        from abcml.features.series import batch_from_payload
+        as_of = date(2026, 3, 1)
+        days = len(units)
+        history = [{"date": as_of - timedelta(days=days - 1 - i), "units_sold": value, "stockout": False,
+                    "discount": 0.0 if discount is None else discount[i]} for i, value in enumerate(units)]
+        plan = [{"date": as_of + timedelta(days=1 + i)} for i in range(schema.HORIZON)]
+        return batch_from_payload(as_of, None, None, history, plan)
+
+    def test_demand_class_follows_the_syntetos_boylan_cut_offs(self):
+        from abcml.features.level_baselines import CLASSES, demand_class
+        cases = {"smooth": [3, 4] * 30, "erratic": [1, 9] * 30, "intermittent": [2, 0, 0] * 20, "lumpy": [1, 0, 0, 9, 0, 0] * 10}
+        for expected, units in cases.items():
+            self.assertEqual(CLASSES[demand_class(self.batch(units))[0]], expected, expected)
+
+    def test_levels_read_only_plain_days(self):
+        from abcml.features.level_baselines import level_rates
+        units = [2] * 60
+        discount = [0.0] * 60
+        for i in range(40, 50):
+            units[i], discount[i] = 10, 0.3
+        rates = level_rates(self.batch(units, discount))
+        for name in ("mean", "ses"):
+            self.assertAlmostEqual(rates[name][0], 2.0, places=6)
+        self.assertAlmostEqual(rates["croston"][0], 1.9, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

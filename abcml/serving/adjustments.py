@@ -1,0 +1,77 @@
+"""The shop's own corrections beyond the level, measured by the backend from past forecasts of this shop.
+
+The backend compares what sold with what the model forecast, per weekday, on promotion days and around each group of
+calendar events, and sends a multiplier only once it has enough evidence and it made the newest weeks closer. They are
+applied here, to the model's daily forecast, so totals, quantiles, confidence and the price response all move together.
+"""
+
+from datetime import date, timedelta
+from typing import Literal
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
+
+from abcml import vn_calendar
+from abcml.simulator.config import EVENTS
+
+MIN_PROMOTION_DISCOUNT = 0.05  # the backend measures the promotion factor on days at least this deep
+FACTOR_MIN, FACTOR_MAX = 0.5, 2.0
+EventGroup = Literal["tet", "gift", "shopping_day", "school"]
+
+
+class PhaseFactors(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    buildup: float | None = Field(default=None, ge=FACTOR_MIN, le=FACTOR_MAX)  # days before the event and its own days
+    after: float | None = Field(default=None, ge=FACTOR_MIN, le=FACTOR_MAX)  # the days after it
+
+
+class FactorAdjustments(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    weekday: list[float] | None = Field(default=None, min_length=7, max_length=7)  # Monday first
+    promotion: float | None = Field(default=None, ge=FACTOR_MIN, le=FACTOR_MAX)
+    events: dict[EventGroup, PhaseFactors] | None = None
+
+    def model_post_init(self, _context) -> None:
+        if self.weekday is not None and any(not FACTOR_MIN <= value <= FACTOR_MAX for value in self.weekday):
+            raise ValueError(f"weekday factors must be in [{FACTOR_MIN}, {FACTOR_MAX}]")
+
+
+def event_phases(day: date) -> set:
+    """The (group, phase) pairs the day is in, with the event windows of the simulated worlds the model learned from."""
+    found = set()
+    for year in (day.year - 1, day.year, day.year + 1):
+        if not vn_calendar.TABLE_FIRST_YEAR <= year <= vn_calendar.TABLE_LAST_YEAR:
+            continue
+        for name, when in vn_calendar.event_dates(year).items():
+            spec = EVENTS.get(name)
+            if spec is None:
+                continue
+            offset = (day - when).days
+            if -spec.pre <= offset < spec.during:
+                found.add((spec.group, "buildup"))
+            elif spec.during <= offset < spec.during + spec.post:
+                found.add((spec.group, "after"))
+    return found
+
+
+def day_multipliers(origin: date, discounts: np.ndarray, adjustments: FactorAdjustments | None) -> np.ndarray:
+    """One multiplier per forecast day starting at `origin`; ones when nothing is adjusted."""
+    horizon = len(discounts)
+    result = np.ones(horizon)
+    if adjustments is None:
+        return result
+    for step in range(horizon):
+        day = origin + timedelta(days=step)
+        factor = 1.0
+        if adjustments.weekday is not None:
+            factor *= adjustments.weekday[day.weekday()]
+        if adjustments.promotion is not None and discounts[step] >= MIN_PROMOTION_DISCOUNT:
+            factor *= adjustments.promotion
+        if adjustments.events:
+            for group, phase in event_phases(day):
+                phases = adjustments.events.get(group)
+                value = getattr(phases, phase) if phases is not None else None
+                if value is not None:
+                    factor *= value
+        result[step] = min(FACTOR_MAX, max(FACTOR_MIN, factor))
+    return result

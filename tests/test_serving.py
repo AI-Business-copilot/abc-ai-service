@@ -89,6 +89,18 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(result["totals"]["d7"] <= result["totals"]["d14"] <= result["totals"]["d28"])
             self.assertIn(result["confidence"], ("HIGH", "MEDIUM", "LOW"))
 
+    def test_a_known_product_group_brings_its_sector_like_in_training(self):
+        """Told only the group, the service must see the same group and sector ids as the training data had."""
+        items = [payload(self.ds, sku, self.origin, category=str(self.ds["category"][sku])) for sku in self.skus]
+        for sku, result in zip(self.skus, self.run_engine(items)["results"]):
+            expected = self.engine.predictor.forecast(self.view.batch(np.array([sku]), self.origin))[0]
+            np.testing.assert_allclose(result["daily"], expected["daily"], rtol=1e-9)
+
+    def test_group_sectors_match_the_simulated_worlds(self):
+        from abcml.simulator.config import CATEGORIES
+        self.assertEqual(schema.CATEGORY_SECTORS, {category.name: category.sector for category in CATEGORIES})
+        self.assertEqual(set(schema.CATEGORY_SECTORS), set(schema.CATEGORY_NAMES))
+
     def test_history_shorter_than_the_training_window_still_uses_the_true_age(self):
         sku = self.skus[0]
         full = self.run_engine([payload(self.ds, sku, self.origin)])["results"][0]
@@ -227,6 +239,73 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result["backtest"]["count"], 4)
         self.assertAlmostEqual(result["backtest"]["mean_28"]["wape"], 0.0)
         self.assertEqual({entry["model"] for entry in result["comparison"]}, {"MEAN_28", "LIGHTGBM_V2"})
+        # The simple methods are scored on the same weeks; on a flat series they are exact, Croston-SBA 5% low by design.
+        self.assertAlmostEqual(result["backtest"]["actual"], 4 * 7 * 2)
+        for name in ("weekday", "ses"):
+            self.assertAlmostEqual(result["backtest"][name]["wape"], 0.0, places=6)
+        self.assertAlmostEqual(result["backtest"]["croston"]["bias"], -0.05, places=6)
+        reference = result["reference"]
+        self.assertEqual(reference["method"], "WEEKDAY_MEAN")
+        self.assertEqual(len(reference["daily"]), H)
+        self.assertAlmostEqual(reference["totals"]["d14"], 28.0)
+
+    def _served_run(self, units_of, corrections, engine=None):
+        history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": units_of(i), "stockout": False}
+                   for i in range(60)]
+        variant = {"variant_id": "s", "history": history, "plan": [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]}
+        if corrections is not None:
+            variant["backtest_corrections"] = corrections
+        return (engine or self.engine).run(RequestV2.model_validate({"request_id": "s", "as_of": "2026-03-01", "variants": [variant]}))["results"][0]
+
+    def test_served_backtest_applies_each_windows_own_corrections(self):
+        cuts = [(date(2026, 3, 1) - timedelta(days=7 * step)).isoformat() for step in range(1, 5)]
+        plain = self._served_run(lambda i: 2, None)
+        self.assertNotIn("served", plain["backtest"])  # an older backend sends no past corrections
+        none = self._served_run(lambda i: 2, [])
+        self.assertAlmostEqual(none["backtest"]["served"]["wape"], none["backtest"]["model"]["wape"], places=9)
+        # Every window had a level correction of 1.5 and weekday factors of 1.2: the served forecast is the model's x 1.8.
+        corrected = self._served_run(lambda i: 2, [{"as_of": cut, "calibration_scale": 1.5, "adjustments": {"weekday": [1.2] * 7}} for cut in cuts])
+        model_bias = corrected["backtest"]["model"]["bias"]
+        self.assertAlmostEqual(corrected["backtest"]["served"]["bias"], (1 + model_bias) * 1.8 - 1, places=6)
+        # Only one window had a correction: the others are scored as the model alone.
+        one = self._served_run(lambda i: 2, [{"as_of": cuts[0], "calibration_scale": 1.5}])
+        self.assertGreater(one["backtest"]["served"]["bias"], model_bias)
+        self.assertLess(one["backtest"]["served"]["bias"], (1 + model_bias) * 1.5 - 1)
+
+    def test_served_backtest_of_a_sparse_product_is_its_28_day_mean_with_its_level_correction(self):
+        cuts = [(date(2026, 3, 1) - timedelta(days=7 * step)).isoformat() for step in range(1, 5)]
+        result = self._served_run(lambda i: 1 if i % 7 == 3 else 0, [{"as_of": cut, "calibration_scale": 1.5} for cut in cuts],
+                                  Engine(self.engine.predictor, EngineConfig(), "sparse"))
+        self.assertEqual(result["selection_reason"], "LOW_VOLUME")
+        self.assertAlmostEqual(result["backtest"]["served"]["bias"], (1 + result["backtest"]["mean_28"]["bias"]) * 1.5 - 1, places=6)
+
+    def test_reference_follows_the_weekday_and_skips_promotion_and_closed_days(self):
+        start = date(2026, 3, 1) - timedelta(days=59)
+        history = []
+        for i in range(60):
+            day = start + timedelta(days=i)
+            promoted = 20 <= i < 27
+            units = 9 if promoted else (4 if day.weekday() == 5 else 1)
+            history.append({"date": day.isoformat(), "units_sold": units, "stockout": False, "discount": 0.3 if promoted else 0.0})
+        plan = [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat(), "store_open": i != 5} for i in range(H)]
+        result = self.engine.run(RequestV2.model_validate({"request_id": "w", "as_of": "2026-03-01", "variants": [
+            {"variant_id": "w", "history": history, "plan": plan}]}))["results"][0]
+        daily = result["reference"]["daily"]
+        saturdays = [step for step in range(H) if (date(2026, 3, 2) + timedelta(days=step)).weekday() == 5]
+        self.assertEqual(daily[5], 0.0)  # closed
+        self.assertGreater(daily[saturdays[1]], 3.0)
+        self.assertLess(daily[0], 1.5)  # the promotion week's 9 a day is left out
+
+    def test_no_reference_when_the_product_is_mostly_on_promotion(self):
+        start = date(2026, 3, 1) - timedelta(days=59)
+        # Only the last 10 of 60 days are at full price: too few to say what the product usually sells.
+        history = [{"date": (start + timedelta(days=i)).isoformat(), "units_sold": 3, "stockout": False,
+                    "discount": 0.0 if i >= 50 else 0.2} for i in range(60)]
+        plan = [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]
+        result = self.engine.run(RequestV2.model_validate({"request_id": "p", "as_of": "2026-03-01", "variants": [
+            {"variant_id": "p", "history": history, "plan": plan}]}))["results"][0]
+        self.assertEqual(result["status"], "OK")
+        self.assertIsNone(result["reference"])
 
     def test_promotion_driver_scale_and_clipping(self):
         sku = self.skus[0]
@@ -292,6 +371,75 @@ class EngineTests(unittest.TestCase):
         self.assertAlmostEqual(fixed["calibration_scale"], 1.4)
         line = next(entry for entry in fixed["comparison"] if entry["model"] == "MEAN_28")
         self.assertAlmostEqual(line["totals"]["d28"], fixed["totals"]["d28"])
+
+    def test_the_shops_own_factors_move_the_model_forecast_day_by_day_and_everything_built_on_it(self):
+        sku = self.skus[0]
+        base_item = payload(self.ds, sku, self.origin)
+        weekday = [1.0, 1.0, 1.0, 1.0, 1.0, 1.3, 1.2]
+        adjusted = payload(self.ds, sku, self.origin, mutate=lambda item: item.update(variant_id="adj", adjustments={"weekday": weekday}))
+        base, adj = self.run_engine([base_item, adjusted])["results"]
+        origin = date.fromisoformat(str(self.ds["dates"][self.origin]))
+        expected = np.array([weekday[(origin + timedelta(days=step)).weekday()] for step in range(H)])
+        np.testing.assert_allclose(adj["factor_multipliers"], expected)
+        np.testing.assert_allclose(np.array(adj["daily"]), np.array(base["daily"]) * expected)
+        self.assertEqual(base["factor_multipliers"], [1.0] * H)
+        self.assertAlmostEqual(adj["totals"]["d7"], sum(adj["daily"][:7]))
+        # The bands come from the adjusted totals, and the model's comparison line still equals the totals.
+        self.assertGreater(adj["quantiles"]["d14"]["p90"], base["quantiles"]["d14"]["p90"])
+        line = next(entry for entry in adj["comparison"] if entry["model"] == adj["model"])
+        for window in ("d7", "d14", "d28"):
+            self.assertAlmostEqual(line["totals"][window], adj["totals"][window])
+        # With the level correction on top, both apply.
+        both = payload(self.ds, sku, self.origin, mutate=lambda item: item.update(variant_id="both", adjustments={"weekday": weekday}, calibration_scale=1.2))
+        np.testing.assert_allclose(self.run_engine([both])["results"][0]["daily"], np.array(base["daily"]) * expected * 1.2)
+
+    def test_factors_follow_the_promotion_days_and_the_event_windows_and_skip_the_fallback(self):
+        from abcml.serving.adjustments import FactorAdjustments, day_multipliers, event_phases
+        # 20/10: five days of build-up and the day itself, then two days after.
+        self.assertIn(("gift", "buildup"), event_phases(date(2026, 10, 15)))
+        self.assertIn(("gift", "buildup"), event_phases(date(2026, 10, 20)))
+        self.assertIn(("gift", "after"), event_phases(date(2026, 10, 22)))
+        self.assertEqual(event_phases(date(2026, 10, 23)), set())
+        discounts = np.zeros(H)
+        discounts[3:6] = 0.2
+        discounts[6] = 0.03  # too shallow to count as a promotion
+        adjustments = FactorAdjustments.model_validate({"promotion": 1.5, "events": {"gift": {"buildup": 1.4, "after": 0.8}}})
+        values = day_multipliers(date(2026, 10, 1), discounts, adjustments)
+        self.assertEqual(list(values[:3]), [1.0, 1.0, 1.0])
+        self.assertEqual(list(values[3:6]), [1.5, 1.5, 1.5])
+        self.assertEqual(values[6], 1.0)
+        self.assertAlmostEqual(values[16], 1.4)  # 17/10
+        self.assertAlmostEqual(values[20], 0.8)  # 21/10
+        # A promotion inside an event's build-up takes both, within the limits.
+        discounts[16] = 0.3
+        self.assertAlmostEqual(day_multipliers(date(2026, 10, 1), discounts, adjustments)[16], 2.0)
+        with self.assertRaises(ValueError):
+            FactorAdjustments.model_validate({"weekday": [1, 1, 1, 1, 1, 1, 3]})
+        # The baseline forecast was never measured against the factors, so it does not take them.
+        history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": 1 if i % 12 == 0 else 0, "stockout": False}
+                   for i in range(60)]
+        plan = [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]
+        body = {"request_id": "f", "as_of": "2026-03-01", "variants": [
+            {"variant_id": "plain", "history": history, "plan": plan},
+            {"variant_id": "adj", "history": history, "plan": plan, "adjustments": {"weekday": [1.3] * 7}}]}
+        plain, adj = Engine(self.engine.predictor, EngineConfig(), "on").run(RequestV2.model_validate(body))["results"]
+        self.assertEqual(adj["model"], "MEAN_28")
+        self.assertAlmostEqual(adj["totals"]["d28"], plain["totals"]["d28"])
+        self.assertEqual(adj["factor_multipliers"], [1.0] * H)
+
+    def test_the_promotion_factor_moves_the_price_response_only_where_there_is_a_discount(self):
+        sku = self.skus[0]
+        as_of = date.fromisoformat(str(self.ds["dates"][self.origin - 1])).isoformat()
+
+        def response(adjustments):
+            item = payload(self.ds, sku, self.origin, mutate=lambda row: ([day.update(discount=0.0) for day in row["plan"]], row.update(adjustments=adjustments)))
+            request = PriceResponseRequest.model_validate({"request_id": "p", "as_of": as_of, "days": 14, "discounts": [0.2], "variant": item})
+            return {entry["discount"]: entry for entry in self.engine.price_response(request)["levels"]}
+
+        plain, lifted = response(None), response({"promotion": 1.5})
+        self.assertAlmostEqual(lifted[0.0]["units"], plain[0.0]["units"])
+        self.assertAlmostEqual(lifted[0.2]["units"], plain[0.2]["units"] * 1.5)
+        self.assertGreater(lifted[0.2]["uplift"], plain[0.2]["uplift"])
 
     def test_next_day_forecast_and_events(self):
         result = self.run_engine([payload(self.ds, self.skus[0], self.origin)])["results"][0]

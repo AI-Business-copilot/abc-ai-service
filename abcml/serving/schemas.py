@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from abcml.features import schema
+from abcml.serving.adjustments import FactorAdjustments
 
 MAX_VARIANTS = 200
 MAX_HISTORY_DAYS = 730
@@ -28,6 +29,15 @@ class PlanDay(BaseModel):
     store_open: StrictBool = True
 
 
+class PastCorrections(BaseModel):
+    """The corrections the backend would have sent on a past day, measured only from what was known then."""
+
+    model_config = ConfigDict(extra="forbid")
+    as_of: date  # the last day of sales of a backtest window's history
+    calibration_scale: float | None = Field(default=None, ge=0.5, le=1.5)
+    adjustments: FactorAdjustments | None = None
+
+
 class VariantV2(BaseModel):
     model_config = ConfigDict(extra="forbid")
     variant_id: str = Field(min_length=1, max_length=100)
@@ -37,6 +47,11 @@ class VariantV2(BaseModel):
     plan: list[PlanDay] = Field(min_length=schema.HORIZON, max_length=schema.HORIZON)
     # Level correction of this product learned from its own past forecasts; applies to whichever forecast is given.
     calibration_scale: float | None = Field(default=None, ge=0.5, le=1.5)
+    # Weekday, promotion and event corrections of this shop that passed the backend's check; only model forecasts take them.
+    adjustments: FactorAdjustments | None = None
+    # Per backtest window, the corrections of that time, so the forecast as served is scored out of sample. Left out by
+    # older backends: then only the model itself is scored. A window without an entry had no correction.
+    backtest_corrections: list[PastCorrections] | None = Field(default=None, max_length=8)
 
 
 class CalibrationInput(BaseModel):

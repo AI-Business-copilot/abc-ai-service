@@ -20,6 +20,12 @@ CATEGORY_NAMES = (
     "ao_thun", "ao_khoac", "quan_jean", "vay_dam", "phu_kien", "cham_soc_da", "trang_diem", "nuoc_hoa_qua_tang",
 )
 SECTOR_NAMES = ("fashion", "cosmetics")
+# The sector of each product group, as the simulated worlds the model learned from have it. The service is told the group
+# only, so the sector is taken from here; a request without a known group stays unknown in both.
+CATEGORY_SECTORS = {
+    "ao_thun": "fashion", "ao_khoac": "fashion", "quan_jean": "fashion", "vay_dam": "fashion", "phu_kien": "fashion",
+    "cham_soc_da": "cosmetics", "trang_diem": "cosmetics", "nuoc_hoa_qua_tang": "cosmetics",
+}
 UNKNOWN_CATEGORY = len(CATEGORY_NAMES)
 UNKNOWN_SECTOR = len(SECTOR_NAMES)
 
