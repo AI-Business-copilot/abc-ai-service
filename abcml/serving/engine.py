@@ -61,9 +61,11 @@ def _metrics(actual: list, forecast: list) -> dict | None:
 def _served_backtest(backtest: dict, by_model: bool) -> dict:
     """The backtest as returned: with the score of the forecast as served (the model with the shop's corrections of each
     window's time, or the 28-day mean with the product's level correction) when the request carried those corrections."""
-    result = {key: value for key, value in backtest.items() if key != "_served"}
+    result = {key: value for key, value in backtest.items() if not key.startswith("_")}
     if "_served" in backtest:
-        result["served"] = backtest["_served"]["MODEL" if by_model else "FALLBACK"]
+        way = "MODEL" if by_model else "FALLBACK"
+        result["served"] = backtest["_served"][way]
+        result["weeks"] = [{**week, "served": backtest["_served_weeks"][way][position]} for position, week in enumerate(backtest.get("weeks", []))]
     return result
 
 
@@ -128,8 +130,8 @@ class Engine:
     # ------------------------------------------------------------------ backtest
     def _backtest(self, prepared: list, as_of: date) -> list:
         """Per prepared variant: the model, mean_28 and the simple methods compared on up to four past 7-day windows."""
-        collected = [{"actual": [], "model": [], "baseline": [], "served_model": [], "served_fallback": [], **{name: [] for name in SIMPLE_METHODS}}
-                     for _ in prepared]
+        collected = [{"as_of": [], "actual": [], "model": [], "baseline": [], "served_model": [], "served_fallback": [],
+                      **{name: [] for name in SIMPLE_METHODS}} for _ in prepared]
         for step in range(1, self.config.backtest_windows + 1):
             members = []
             for index, item in enumerate(prepared):
@@ -160,6 +162,7 @@ class Engine:
             simple = {"weekday": weekday_daily(stacked)[:, :BACKTEST_STEP].sum(axis=1),
                       "ses": rates["ses"] * open_days, "croston": rates["croston_sba"] * open_days}
             for position, (index, _, actual, cut_day) in enumerate(members):
+                collected[index]["as_of"].append(cut_day)
                 collected[index]["actual"].append(actual)
                 collected[index]["model"].append(float(daily[position, :BACKTEST_STEP].sum()))
                 collected[index]["baseline"].append(float(baseline[position] * BACKTEST_STEP))
@@ -179,10 +182,16 @@ class Engine:
             result = {"count": len(item["actual"]), "actual": float(sum(item["actual"])),
                       "model": _metrics(item["actual"], item["model"]), "mean_28": _metrics(item["actual"], item["baseline"]),
                       **{name: _metrics(item["actual"], item[name]) for name in SIMPLE_METHODS}}
+            # Each scored week, newest first, so the owner can see where each method was off and not only by how much.
+            result["weeks"] = [{"as_of": item["as_of"][week].isoformat(), "actual": float(item["actual"][week]),
+                                "model": item["model"][week], "mean_28": item["baseline"][week],
+                                **{name: item[name][week] for name in SIMPLE_METHODS}}
+                               for week in range(len(item["actual"]))]
             if slot["variant"].backtest_corrections is not None:
                 # Both ways the product could be served; `run` keeps the one its forecast takes.
                 result["_served"] = {"MODEL": _metrics(item["actual"], item["served_model"]),
                                      "FALLBACK": _metrics(item["actual"], item["served_fallback"])}
+                result["_served_weeks"] = {"MODEL": item["served_model"], "FALLBACK": item["served_fallback"]}
             results.append(result)
         return results
 
@@ -310,7 +319,7 @@ class Engine:
                 results[item["result"]["variant_id"]] = item["result"]
         if prepared:
             stacked = stack_batches([item["batch"] for item in prepared])
-            backtests = self._backtest(prepared, as_of) if supported else [{"count": 0, "actual": 0.0, "model": None, "mean_28": None, **{name: None for name in SIMPLE_METHODS}}] * len(prepared)
+            backtests = self._backtest(prepared, as_of) if supported else [{"count": 0, "actual": 0.0, "model": None, "mean_28": None, "weeks": [], **{name: None for name in SIMPLE_METHODS}}] * len(prepared)
             if supported:
                 features, daily_model = self.predictor.daily(stacked)
             else:

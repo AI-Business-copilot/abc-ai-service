@@ -267,6 +267,15 @@ class EngineTests(unittest.TestCase):
         corrected = self._served_run(lambda i: 2, [{"as_of": cut, "calibration_scale": 1.5, "adjustments": {"weekday": [1.2] * 7}} for cut in cuts])
         model_bias = corrected["backtest"]["model"]["bias"]
         self.assertAlmostEqual(corrected["backtest"]["served"]["bias"], (1 + model_bias) * 1.8 - 1, places=6)
+        # Week by week, newest first, every method on the same weeks; the served forecast only when it was scored.
+        weeks = corrected["backtest"]["weeks"]
+        self.assertEqual([week["as_of"] for week in weeks], cuts)
+        for week in weeks:
+            self.assertEqual(week["actual"], 14.0)
+            self.assertAlmostEqual(week["served"], week["model"] * 1.8, places=6)
+            self.assertAlmostEqual(week["weekday"], 14.0, places=6)
+        self.assertNotIn("served", plain["backtest"]["weeks"][0])
+        self.assertEqual(len(plain["backtest"]["weeks"]), 4)
         # Only one window had a correction: the others are scored as the model alone.
         one = self._served_run(lambda i: 2, [{"as_of": cuts[0], "calibration_scale": 1.5}])
         self.assertGreater(one["backtest"]["served"]["bias"], model_bias)
