@@ -30,6 +30,8 @@ class FactorAdjustments(BaseModel):
     weekday: list[float] | None = Field(default=None, min_length=7, max_length=7)  # Monday first
     promotion: float | None = Field(default=None, ge=FACTOR_MIN, le=FACTOR_MAX)
     events: dict[EventGroup, PhaseFactors] | None = None
+    # Promotion days inside an event phase, a context of the shop's own: multiplied on top of the promotion and event factors.
+    overlaps: dict[EventGroup, PhaseFactors] | None = None
 
     def model_post_init(self, _context) -> None:
         if self.weekday is not None and any(not FACTOR_MIN <= value <= FACTOR_MAX for value in self.weekday):
@@ -54,8 +56,11 @@ def event_phases(day: date) -> set:
     return found
 
 
-def day_multipliers(origin: date, discounts: np.ndarray, adjustments: FactorAdjustments | None) -> np.ndarray:
-    """One multiplier per forecast day starting at `origin`; ones when nothing is adjusted."""
+def day_multipliers(origin: date, discounts: np.ndarray, adjustments: FactorAdjustments | None, with_events: bool = True) -> np.ndarray:
+    """One multiplier per forecast day starting at `origin`; ones when nothing is adjusted.
+
+    `with_events=False` reads the days as if no event fell on them, as the explanation does when it switches events off.
+    """
     horizon = len(discounts)
     result = np.ones(horizon)
     if adjustments is None:
@@ -65,11 +70,12 @@ def day_multipliers(origin: date, discounts: np.ndarray, adjustments: FactorAdju
         factor = 1.0
         if adjustments.weekday is not None:
             factor *= adjustments.weekday[day.weekday()]
-        if adjustments.promotion is not None and discounts[step] >= MIN_PROMOTION_DISCOUNT:
+        promoted = discounts[step] >= MIN_PROMOTION_DISCOUNT
+        if adjustments.promotion is not None and promoted:
             factor *= adjustments.promotion
-        if adjustments.events:
-            for group, phase in event_phases(day):
-                phases = adjustments.events.get(group)
+        for group, phase in (event_phases(day) if with_events and (adjustments.events or adjustments.overlaps) else ()):
+            for table, applies in ((adjustments.events, True), (adjustments.overlaps, promoted)):
+                phases = table.get(group) if table and applies else None
                 value = getattr(phases, phase) if phases is not None else None
                 if value is not None:
                     factor *= value

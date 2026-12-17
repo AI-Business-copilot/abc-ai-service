@@ -69,6 +69,15 @@ def _served_backtest(backtest: dict, by_model: bool) -> dict:
     return result
 
 
+def shapley_pair(both: np.ndarray, without_a: np.ndarray, without_b: np.ndarray, neither: np.ndarray) -> tuple:
+    """What each of two factors added, crediting each the average of switching it off first and last.
+
+    The two shares always add up to `both - neither`, whether the factors add up, saturate or feed each other: with 10 units
+    on a plain day, 15 with the promotion alone, 13 with the event alone and 18 with both, the promotion added 5 and the event 3.
+    """
+    return ((both - without_a) + (without_b - neither)) / 2, ((both - without_b) + (without_a - neither)) / 2
+
+
 def events_in_window(origin: date, horizon: int = schema.HORIZON) -> list:
     """Calendar events dated inside the forecast window, plus Tet when it starts within three weeks after it."""
     found = []
@@ -196,9 +205,12 @@ class Engine:
         return results
 
     # ------------------------------------------------------------------ explanations
-    def _drivers(self, batch: SeriesBatch, features: np.ndarray, daily: np.ndarray) -> list:
-        """What moved each forecast: every factor is switched off in turn and the model is asked again.
+    def _drivers(self, batch: SeriesBatch, features: np.ndarray, daily: np.ndarray, origin: date, adjustments: list) -> list:
+        """What moved each forecast, as served with the shop's own factors (`adjustments`, one per series or None).
 
+        A promotion inside an event phase is moved by both at once, and switching one off first or last gives it a different
+        share. Each is credited the average of the two orders (its Shapley value), so the shares add up to what the two did
+        together; `overlap_days` counts the promotion days the event also moved, where the split is the model's estimate.
         Promotion is measured on the first 14 days (the replenishment horizon); events and closures on all 28.
         """
         skus, horizon = batch.skus, schema.HORIZON
@@ -210,30 +222,54 @@ class Engine:
             return rates.reshape(skus, horizon) * future_open
 
         names = {name: position for position, name in enumerate(schema.FEATURE_NAMES)}
-        no_events = features.copy()
-        for name in schema.EVENT_COLUMNS:
-            no_events[:, :, names[name]] = np.nan
-        no_events[:, :, names["is_public_holiday"]] = 0
-        without_events = counterfactual(no_events, batch.future_open)
+
+        def without_events_of(matrix: np.ndarray) -> np.ndarray:
+            stripped = matrix.copy()
+            for name in schema.EVENT_COLUMNS:
+                stripped[:, :, names[name]] = np.nan
+            stripped[:, :, names["is_public_holiday"]] = 0
+            return counterfactual(stripped, batch.future_open)
+
+        zeros = np.zeros_like(batch.future_discount)
+
+        def served(units: np.ndarray, row: int, discounts: np.ndarray, with_events: bool) -> np.ndarray:
+            return units[row] * day_multipliers(origin, discounts[row], adjustments[row], with_events)
+
+        without_events = without_events_of(features)
         promo_active = (batch.future_discount > 0).any(axis=1)
         closed = ~batch.future_open.all(axis=1)
-        without_promo = without_open = None
+        without_promo = neither = without_open = None
         if promo_active.any():
-            without_promo = self.predictor.daily(SeriesBatch(**{**batch.__dict__, "future_discount": np.zeros_like(batch.future_discount)}))[1]
+            promo_off, _ = compute_features(SeriesBatch(**{**batch.__dict__, "future_discount": zeros}))
+            without_promo, neither = counterfactual(promo_off, batch.future_open), without_events_of(promo_off)
         if closed.any():
             without_open = self.predictor.daily(SeriesBatch(**{**batch.__dict__, "future_open": np.ones_like(batch.future_open)}))[1]
         results = []
         for row in range(skus):
             drivers = []
-            total14, total28 = daily[row, :14].sum(), daily[row].sum()
-            if promo_active[row] and without_promo[row, :14].sum() > 0:
-                effect = total14 / without_promo[row, :14].sum() - 1
-                drivers.append({"key": "promotion", "effect": float(effect), "max_discount": float(batch.future_discount[row].max()),
-                                "days_in_14": int((batch.future_discount[row, :14] > 0).sum())})
-            if without_events[row].sum() > 0:
-                effect = float(total28 / without_events[row].sum() - 1)
+            full = served(daily, row, batch.future_discount, True)
+            no_events = served(without_events, row, batch.future_discount, False)
+            total14, total28 = full[:14].sum(), full.sum()
+            event_share = full - no_events
+            if promo_active[row]:
+                no_promo = served(without_promo, row, zeros, True)
+                no_both = served(neither, row, zeros, False)
+                promo_share, event_share = shapley_pair(full, no_promo, no_events, no_both)
+                promoted = batch.future_discount[row] > 0
+                moved = np.abs(full - no_events) >= DRIVER_MIN_EFFECT * np.maximum(full, 1e-9)
+                overlap = promoted & moved
+                rest14 = total14 - promo_share[:14].sum()
+                if rest14 > 0:
+                    drivers.append({"key": "promotion", "effect": float(promo_share[:14].sum() / rest14), "max_discount": float(batch.future_discount[row].max()),
+                                    "days_in_14": int(promoted[:14].sum()), "overlap_days": int(overlap[:14].sum())})
+            rest28 = total28 - event_share.sum()
+            if rest28 > 0:
+                effect = float(event_share.sum() / rest28)
                 if abs(effect) >= DRIVER_MIN_EFFECT:
-                    drivers.append({"key": "events", "effect": effect})
+                    driver = {"key": "events", "effect": effect}
+                    if promo_active[row]:
+                        driver["overlap_days"] = int(overlap.sum())
+                    drivers.append(driver)
             if closed[row] and without_open[row].sum() > 0:
                 drivers.append({"key": "closure", "effect": float(total28 / without_open[row].sum() - 1)})
             results.append(sorted(drivers, key=lambda item: -abs(item["effect"])))
@@ -357,7 +393,8 @@ class Engine:
             summaries = self.predictor.summarize(chosen, stacked, scales)
             drivers = [[] for _ in prepared]
             if supported and use_model.any():
-                drivers = self._drivers(stacked, features, daily_model)
+                drivers = self._drivers(stacked, features, daily_model, origin,
+                                        [item["variant"].adjustments if use_model[index] else None for index, item in enumerate(prepared)])
             for index, item in enumerate(prepared):
                 variant, history, summary, bt = item["variant"], item["history"], summaries[index], backtests[index]
                 daily = summary["daily"]

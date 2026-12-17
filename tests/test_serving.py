@@ -422,6 +422,15 @@ class EngineTests(unittest.TestCase):
         # A promotion inside an event's build-up takes both, within the limits.
         discounts[16] = 0.3
         self.assertAlmostEqual(day_multipliers(date(2026, 10, 1), discounts, adjustments)[16], 2.0)
+        # The shop's own context for promotion days inside the build-up goes on top, only where both fall.
+        overlapping = FactorAdjustments.model_validate({"promotion": 1.2, "events": {"gift": {"buildup": 1.3}}, "overlaps": {"gift": {"buildup": 0.8}}})
+        values = day_multipliers(date(2026, 10, 1), discounts, overlapping)
+        self.assertAlmostEqual(values[16], 1.2 * 1.3 * 0.8)  # 17/10, promoted
+        self.assertAlmostEqual(values[15], 1.3)  # 16/10, no promotion: the context does not apply
+        self.assertAlmostEqual(values[4], 1.2)  # 05/10, a promotion outside any event
+        self.assertAlmostEqual(day_multipliers(date(2026, 10, 1), discounts, overlapping, with_events=False)[16], 1.2)
+        with self.assertRaises(ValueError):
+            FactorAdjustments.model_validate({"overlaps": {"gift": {"buildup": 2.5}}})
         with self.assertRaises(ValueError):
             FactorAdjustments.model_validate({"weekday": [1, 1, 1, 1, 1, 1, 3]})
         # The baseline forecast was never measured against the factors, so it does not take them.
@@ -435,6 +444,37 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(adj["model"], "MEAN_28")
         self.assertAlmostEqual(adj["totals"]["d28"], plain["totals"]["d28"])
         self.assertEqual(adj["factor_multipliers"], [1.0] * H)
+
+    def test_promotion_and_event_share_what_they_did_together_fairly(self):
+        from abcml.serving.adjustments import event_phases
+        from abcml.serving.engine import shapley_pair
+        promo, event = shapley_pair(np.array([18.0]), np.array([13.0]), np.array([15.0]), np.array([10.0]))
+        self.assertEqual((promo[0], event[0]), (5.0, 3.0))
+        rng = np.random.default_rng(1)
+        both, a, b, none = rng.uniform(1, 9, size=(4, 28))
+        share_a, share_b = shapley_pair(both, a, b, none)
+        np.testing.assert_allclose(share_a + share_b, both - none)
+        # A promotion inside a gift build-up, on days the shop's own context lowers: every such day is shared with the event.
+        dates = [date.fromisoformat(str(value)) for value in self.ds["dates"]]
+        origin = next(t for t in range(200, 600) if any(("gift", "buildup") in event_phases(dates[t + step]) for step in range(3, 10)))
+        inside = [step for step in range(14) if ("gift", "buildup") in event_phases(dates[origin + step])]
+
+        def promoted(item, overlaps=None):
+            for step, day in enumerate(item["plan"]):
+                day["discount"] = 0.3 if step in inside else 0.0
+            if overlaps:
+                item["adjustments"] = {"overlaps": {"gift": {"buildup": overlaps}}}
+
+        sku = self.skus[0]
+        results = self.engine.run(request_of(self.ds, [
+            payload(self.ds, sku, origin, mutate=promoted),
+            payload(self.ds, sku, origin, mutate=lambda item: (promoted(item, 0.6), item.update(variant_id="ctx")))], origin))["results"]
+        plain, context = results
+        self.assertEqual([context["factor_multipliers"][step] for step in inside], [0.6] * len(inside))
+        drivers = {driver["key"]: driver for driver in context["drivers"]}
+        self.assertEqual(drivers["promotion"]["days_in_14"], len(inside))
+        self.assertEqual(drivers["promotion"]["overlap_days"], len(inside))  # the context moved every one of them
+        self.assertLess(drivers["promotion"]["effect"], {d["key"]: d for d in plain["drivers"]}["promotion"]["effect"])
 
     def test_the_promotion_factor_moves_the_price_response_only_where_there_is_a_discount(self):
         sku = self.skus[0]
