@@ -490,6 +490,27 @@ class EngineTests(unittest.TestCase):
         self.assertAlmostEqual(lifted[0.2]["units"], plain[0.2]["units"] * 1.5)
         self.assertGreater(lifted[0.2]["uplift"], plain[0.2]["uplift"])
 
+    def test_a_weak_promotion_factor_never_makes_a_deeper_discount_sell_less(self):
+        sku = self.skus[0]
+        as_of = date.fromisoformat(str(self.ds["dates"][self.origin - 1])).isoformat()
+
+        def response(adjustments):
+            item = payload(self.ds, sku, self.origin, mutate=lambda row: ([day.update(discount=0.0) for day in row["plan"]], row.update(adjustments=adjustments)))
+            request = PriceResponseRequest.model_validate({"request_id": "p", "as_of": as_of, "days": 14, "discounts": [0.1, 0.2, 0.3, 0.5], "variant": item})
+            return self.engine.price_response(request)["levels"]
+
+        plain = response(None)
+        for adjustments in ({"promotion": 0.6}, {"promotion": 0.8, "overlaps": {"gift": {"buildup": 0.6}}}):
+            levels = response(adjustments)
+            units = [entry["units"] for entry in levels]
+            self.assertEqual(units, sorted(units))
+            self.assertAlmostEqual(units[0], plain[0]["units"])  # keeping the price is untouched
+            self.assertTrue(all(entry["uplift"] >= 0 and entry["low"] <= entry["units"] <= entry["high"] for entry in levels))
+        # Where the factor leaves a discount above keeping the price it is still the factor that sets it.
+        weak = response({"promotion": 0.6})
+        self.assertEqual(weak[1]["units"], weak[0]["units"])  # 10% off reads as adding nothing
+        self.assertAlmostEqual(weak[-1]["units"], max(weak[0]["units"], plain[-1]["units"] * 0.6))
+
     def test_next_day_forecast_and_events(self):
         result = self.run_engine([payload(self.ds, self.skus[0], self.origin)])["results"][0]
         daily = result["daily"]

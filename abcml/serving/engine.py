@@ -318,6 +318,10 @@ class Engine:
         daily = daily * np.stack([day_multipliers(origin, stacked.future_discount[row], request.variant.adjustments)
                                   for row in range(stacked.skus)])
         model_total = daily[:, start:end].sum(axis=1) + daily[:, horizon - 1] * beyond
+        # The shop's promotion factor is one number measured on its own promotions (mostly 15-25% off); below 1 it can put a
+        # shallow discount under keeping the price. A deeper discount never sells less: it takes at least what a shallower
+        # one (or none) does, so where the shop's promotions did not lift sales a light discount reads as adding nothing.
+        model_total = np.maximum.accumulate(model_total)
         zero = levels.index(0.0)
         reference = history_rates(stack_batches([batch]))["mean_28"][0]
         open_days = batch.future_open[0, start:end].sum() + batch.future_open[0, horizon - 1] * beyond
