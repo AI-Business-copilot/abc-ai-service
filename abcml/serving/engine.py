@@ -27,7 +27,7 @@ DRIVER_MIN_EFFECT = 0.03
 
 @dataclass(frozen=True)
 class EngineConfig:
-    backtest_windows: int = 4
+    backtest_windows: int = 6  # as many weeks as the shop's check of published forecasts keeps, so both read alike
     gate_ratio: float | None = None  # fall back when model WAPE > ratio * mean_28 WAPE over enough windows
     sparse_rate: float | None = 0.2  # units/day of mean_28 below which the series is too sparse for the model to beat it
     gate_min_windows: int = 3
@@ -138,7 +138,7 @@ class Engine:
 
     # ------------------------------------------------------------------ backtest
     def _backtest(self, prepared: list, as_of: date) -> list:
-        """Per prepared variant: the model, mean_28 and the simple methods compared on up to four past 7-day windows."""
+        """Per prepared variant: the model, mean_28 and the simple methods compared on up to six past 7-day windows."""
         collected = [{"as_of": [], "actual": [], "model": [], "baseline": [], "served_model": [], "served_fallback": [],
                       **{name: [] for name in SIMPLE_METHODS}} for _ in prepared]
         for step in range(1, self.config.backtest_windows + 1):
@@ -151,7 +151,9 @@ class Engine:
                 window = history[cut:cut + BACKTEST_STEP]
                 if not all(day.stockout is False for day in window):
                     continue
-                future = [_history_as_plan(day) for day in history[cut:]] + item["plan"][:schema.HORIZON - (len(history) - cut)]
+                # The horizon after the cut: the days already lived as they really were, then the plan; past four windows the
+                # lived days alone fill it.
+                future = ([_history_as_plan(day) for day in history[cut:]] + list(item["plan"]))[:schema.HORIZON]
                 rows = [{"date": day.date, "units_sold": day.units_sold, "stockout": day.stockout, "discount": day.discount,
                          "store_open": day.store_open} for day in history[:cut]]
                 category = item["variant"].category

@@ -244,6 +244,13 @@ class EngineTests(unittest.TestCase):
         for name in ("weekday", "ses"):
             self.assertAlmostEqual(result["backtest"][name]["wape"], 0.0, places=6)
         self.assertAlmostEqual(result["backtest"]["croston"]["bias"], -0.05, places=6)
+        # A longer history is scored on six weeks, as many as the shop keeps of its published forecasts.
+        long = [{"date": (date(2026, 3, 1) - timedelta(days=89 - i)).isoformat(), "units_sold": 2, "stockout": False} for i in range(90)]
+        longer = self.engine.run(RequestV2.model_validate({
+            "request_id": "l", "as_of": "2026-03-01", "variants": [{
+                "variant_id": "l", "history": long, "plan": [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]}]}))["results"][0]
+        self.assertEqual(longer["backtest"]["count"], 6)
+        self.assertEqual(len(longer["backtest"]["weeks"]), 6)
         reference = result["reference"]
         self.assertEqual(reference["method"], "WEEKDAY_MEAN")
         self.assertEqual(len(reference["daily"]), H)
