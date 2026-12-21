@@ -230,6 +230,29 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(result["model"], "MEAN_28")
             self.assertGreaterEqual(result["backtest"]["count"], 3)
 
+    def test_backtest_leaves_out_only_the_days_out_of_stock(self):
+        # Sixty days of 2 a day; the newest week ran out on two days, the third newest on four.
+        history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": 2, "stockout": False} for i in range(60)]
+        for index in (54, 55, 40, 41, 42, 43):
+            history[index].update(units_sold=0, stockout=True)
+        history[33]["stockout"] = None  # unknown stock is left out like a stockout
+        request = RequestV2.model_validate({
+            "request_id": "s", "as_of": "2026-03-01", "variants": [{
+                "variant_id": "s", "history": history, "plan": [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]}]})
+        backtest = self.engine.run(request)["results"][0]["backtest"]
+        # The week with five days in stock is scored on those five; the one with three is too short and left out.
+        self.assertEqual([week["days"] for week in backtest["weeks"]], [5, 7, 6])
+        self.assertEqual(backtest["count"], 3)
+        self.assertAlmostEqual(backtest["actual"], (5 + 7 + 6) * 2)
+        newest = backtest["weeks"][0]
+        self.assertAlmostEqual(newest["actual"], 10)
+        # Every method is summed over the same five days, so the 28-day mean stays exact.
+        self.assertAlmostEqual(newest["mean_28"], 10)
+        self.assertAlmostEqual(backtest["mean_28"]["wape"], 0.0)
+        for name in ("weekday", "ses"):
+            self.assertAlmostEqual(backtest[name]["wape"], 0.0, places=6)
+        self.assertLess(newest["model"], 6 * 2, "the model is summed over five days, not seven")
+
     def test_backtest_of_a_constant_series_is_exact_for_the_baseline(self):
         history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": 2, "stockout": False} for i in range(60)]
         request = RequestV2.model_validate({
@@ -251,6 +274,7 @@ class EngineTests(unittest.TestCase):
                 "variant_id": "l", "history": long, "plan": [{"date": (date(2026, 3, 2) + timedelta(days=i)).isoformat()} for i in range(H)]}]}))["results"][0]
         self.assertEqual(longer["backtest"]["count"], 6)
         self.assertEqual(len(longer["backtest"]["weeks"]), 6)
+        self.assertEqual({week["days"] for week in longer["backtest"]["weeks"]}, {7})
         reference = result["reference"]
         self.assertEqual(reference["method"], "WEEKDAY_MEAN")
         self.assertEqual(len(reference["daily"]), H)

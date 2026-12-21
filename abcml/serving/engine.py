@@ -21,6 +21,10 @@ REFERENCE_NAME = "WEEKDAY_MEAN"  # the line shown next to the forecast: what the
 SIMPLE_METHODS = ("weekday", "ses", "croston")  # scored in the backtest beside mean_28, for the shop's comparison of methods
 MAX_TRAINED_DISCOUNT = 0.5
 BACKTEST_STEP = 7
+# Days of a backtest week that must have ended in stock for it to be scored. Only the days that ran out of stock (or whose
+# stock is unknown) are left out, from the forecast and from what sold alike: a product that sells out often still gets its
+# weeks scored, instead of the check keeping only the weeks it had stock throughout.
+MIN_SCORED_DAYS = 4
 MIN_HISTORY_DAYS = schema.MIN_HISTORY
 DRIVER_MIN_EFFECT = 0.03
 
@@ -138,8 +142,11 @@ class Engine:
 
     # ------------------------------------------------------------------ backtest
     def _backtest(self, prepared: list, as_of: date) -> list:
-        """Per prepared variant: the model, mean_28 and the simple methods compared on up to six past 7-day windows."""
-        collected = [{"as_of": [], "actual": [], "model": [], "baseline": [], "served_model": [], "served_fallback": [],
+        """Per prepared variant: the model, mean_28 and the simple methods compared on up to six past 7-day windows.
+
+        Each method is summed over the same days of a window, the ones that ended in stock (`days` of them, at least
+        MIN_SCORED_DAYS), and compared with what sold on those days."""
+        collected = [{"as_of": [], "days": [], "actual": [], "model": [], "baseline": [], "served_model": [], "served_fallback": [],
                       **{name: [] for name in SIMPLE_METHODS}} for _ in prepared]
         for step in range(1, self.config.backtest_windows + 1):
             members = []
@@ -149,7 +156,8 @@ class Engine:
                 if cut < MIN_HISTORY_DAYS:
                     continue
                 window = history[cut:cut + BACKTEST_STEP]
-                if not all(day.stockout is False for day in window):
+                scored = np.array([day.stockout is False for day in window], dtype=float)
+                if scored.sum() < MIN_SCORED_DAYS:
                     continue
                 # The horizon after the cut: the days already lived as they really were, then the plan; past four windows the
                 # lived days alone fill it.
@@ -159,24 +167,28 @@ class Engine:
                 category = item["variant"].category
                 batch = batch_from_payload(history[cut - 1].date, category, schema.CATEGORY_SECTORS.get(category), rows, future,
                                            item["variant"].age_days)
-                members.append((index, batch, sum(day.units_sold for day in window), history[cut - 1].date))
+                sold = sum(day.units_sold for day, counted in zip(window, scored) if counted)
+                members.append((index, batch, sold, history[cut - 1].date, scored))
             if not members:
                 continue
-            stacked = stack_batches([batch for _, batch, _, _ in members])
+            stacked = stack_batches([member[1] for member in members])
+            mask = np.stack([member[4] for member in members])  # [members, 7]: 1 on the days scored
             features, base = compute_features(stacked)
             head = features[:, :BACKTEST_STEP].reshape(len(members) * BACKTEST_STEP, -1)
             rates = self.predictor.rates(head, np.repeat(base, BACKTEST_STEP)).reshape(len(members), BACKTEST_STEP)
             daily = rates * stacked.future_open[:, :BACKTEST_STEP]
             rates = history_rates(stacked)
             baseline = rates["mean_28"]
-            open_days = stacked.future_open[:, :BACKTEST_STEP].sum(axis=1)
-            simple = {"weekday": weekday_daily(stacked)[:, :BACKTEST_STEP].sum(axis=1),
+            counted = mask.sum(axis=1)
+            open_days = (stacked.future_open[:, :BACKTEST_STEP] * mask).sum(axis=1)
+            simple = {"weekday": (weekday_daily(stacked)[:, :BACKTEST_STEP] * mask).sum(axis=1),
                       "ses": rates["ses"] * open_days, "croston": rates["croston_sba"] * open_days}
-            for position, (index, _, actual, cut_day) in enumerate(members):
+            for position, (index, _, actual, cut_day, _) in enumerate(members):
                 collected[index]["as_of"].append(cut_day)
+                collected[index]["days"].append(int(counted[position]))
                 collected[index]["actual"].append(actual)
-                collected[index]["model"].append(float(daily[position, :BACKTEST_STEP].sum()))
-                collected[index]["baseline"].append(float(baseline[position] * BACKTEST_STEP))
+                collected[index]["model"].append(float((daily[position, :BACKTEST_STEP] * mask[position]).sum()))
+                collected[index]["baseline"].append(float(baseline[position] * counted[position]))
                 past = prepared[index]["variant"].backtest_corrections
                 if past is not None:
                     # The forecast as it would have been served then: the corrections of that time, never today's.
@@ -184,8 +196,8 @@ class Engine:
                     scale = entry.calibration_scale if entry is not None and entry.calibration_scale is not None else 1.0
                     multipliers = day_multipliers(cut_day + timedelta(days=1), stacked.future_discount[position, :BACKTEST_STEP],
                                                   entry.adjustments if entry is not None else None)
-                    collected[index]["served_model"].append(float((daily[position, :BACKTEST_STEP] * multipliers).sum()) * scale)
-                    collected[index]["served_fallback"].append(float(baseline[position] * BACKTEST_STEP) * scale)
+                    collected[index]["served_model"].append(float((daily[position, :BACKTEST_STEP] * multipliers * mask[position]).sum()) * scale)
+                    collected[index]["served_fallback"].append(float(baseline[position] * counted[position]) * scale)
                 for name in SIMPLE_METHODS:
                     collected[index][name].append(float(simple[name][position]))
         results = []
@@ -194,7 +206,7 @@ class Engine:
                       "model": _metrics(item["actual"], item["model"]), "mean_28": _metrics(item["actual"], item["baseline"]),
                       **{name: _metrics(item["actual"], item[name]) for name in SIMPLE_METHODS}}
             # Each scored week, newest first, so the owner can see where each method was off and not only by how much.
-            result["weeks"] = [{"as_of": item["as_of"][week].isoformat(), "actual": float(item["actual"][week]),
+            result["weeks"] = [{"as_of": item["as_of"][week].isoformat(), "days": item["days"][week], "actual": float(item["actual"][week]),
                                 "model": item["model"][week], "mean_28": item["baseline"][week],
                                 **{name: item[name][week] for name in SIMPLE_METHODS}}
                                for week in range(len(item["actual"]))]
