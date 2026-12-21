@@ -29,10 +29,10 @@ from abcml.serving.adjustments import event_phases
 from abcml.training import worlds
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v3"
+MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v3-yearly"
 TUNE = {211: worlds.CALIBRATION, 212: worlds.CALIBRATION}
 REPORT = {221: worlds.STRESS, 222: worlds.STRESS, 223: worlds.STRESS, 224: worlds.STRESS}
-HISTORY_CAP = 60
+HISTORY_CAP = schema.HISTORY_DAYS  # what the backend sends and the deployed model was trained with
 FIRST, LAST = date(2025, 1, 5), date(2025, 12, 1)
 SPARSE_RATE = 0.2  # the service answers with mean_28 below this
 RATIO_CLIP = (1 / 3, 3.0)

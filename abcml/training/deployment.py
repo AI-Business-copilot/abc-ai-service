@@ -12,12 +12,14 @@ from abcml.features import schema
 from abcml.training import baselines, data, evaluate, experiments, train, worlds
 
 DROPPED_FEATURES = ("category_id", "sector_id")
-DROPPED_GROUPS = ("yearly",)
+# The year-ago group is kept: with the full window it lowered the 28-day WAPE on validation and stress from 28.9% to 28.3%
+# (2026-12-21). A shop with less than a year of history leaves it empty, as the model saw for young series in training.
+DROPPED_GROUPS = ()
 CAPS = (60, 120, schema.HISTORY_DAYS)
 
 
 def deploy_columns() -> list:
-    """Schema columns of the deployment model: no store categories (the real tree differs), no year-ago lag."""
+    """Schema columns of the deployment model: no store categories (the real tree differs)."""
     dropped = set(DROPPED_FEATURES) | {name for group in DROPPED_GROUPS for name in schema.FEATURE_GROUPS[group]}
     return [index for index, name in enumerate(schema.FEATURE_NAMES) if name not in dropped]
 
@@ -71,9 +73,10 @@ def unknown_category_experiment(root: Path, run: Path, predictor) -> dict:
     return results
 
 
-DEPLOY_CAP = 60
+DEPLOY_CAP = schema.HISTORY_DAYS  # the backend sends up to the model's full window (60 days until 2026-12-21)
 DEPLOY_ROUNDS = 3000
 DEPLOY_PATIENCE = 100
+DEPLOY_VARIANT = "V4-deploy-yearly"
 
 
 def train_deploy(root: Path, run: Path, out: Path) -> dict:
@@ -86,13 +89,13 @@ def train_deploy(root: Path, run: Path, out: Path) -> dict:
     info = json.loads((run / "train.json").read_text(encoding="utf-8"))
     params = info["variants"]["V4"]["params"]
     variant, columns = train.VARIANTS["V4"], deploy_columns()
-    train_arrays = data.training_arrays(data.assemble(root, worlds.TRAIN, history_cap=DEPLOY_CAP))
-    validation = data.assemble(root, worlds.VALIDATION, history_cap=DEPLOY_CAP)
+    train_arrays = data.training_arrays(data.assemble(root, worlds.TRAIN, history_cap=_cap(DEPLOY_CAP)))
+    validation = data.assemble(root, worlds.VALIDATION, history_cap=_cap(DEPLOY_CAP))
     booster, _ = train.fit(variant, params, train_arrays, data.training_arrays(validation), rounds=DEPLOY_ROUNDS,
                            early_stopping=DEPLOY_PATIENCE, columns=columns)
     predictor = Predictor(booster, offset=True, columns=columns)
 
-    calibration_frame = data.assemble(root, worlds.CALIBRATION, history_cap=DEPLOY_CAP)
+    calibration_frame = data.assemble(root, worlds.CALIBRATION, history_cap=_cap(DEPLOY_CAP))
     table = evaluate.window_table(calibration_frame, predictor.rates(calibration_frame.X, calibration_frame.baseline))
     usable = {window: table[window]["usable"] for window in WINDOWS}
     calibration = Calibration.fit({w: table[w]["model"][usable[w]] for w in WINDOWS},
@@ -106,7 +109,7 @@ def train_deploy(root: Path, run: Path, out: Path) -> dict:
     extra = {"deployment": {"history_cap": DEPLOY_CAP, "dropped_features": list(DROPPED_FEATURES),
                             "dropped_groups": list(DROPPED_GROUPS)},
              "validation_summary": summary, "coverage_validation": coverage, "best_iteration": booster.best_iteration}
-    artifact.save(out, booster, calibration, variant="V4-deploy", offset=True,
+    artifact.save(out, booster, calibration, variant=DEPLOY_VARIANT, offset=True,
                   params=params | {"learning_rate": 0.03}, columns=columns, extra=extra)
     reloaded = artifact.load(out)
     rows = np.random.default_rng(0).choice(len(validation), size=5000, replace=False)

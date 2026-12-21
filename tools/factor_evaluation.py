@@ -25,9 +25,9 @@ from abcml.serving.adjustments import FactorAdjustments, day_multipliers, event_
 from abcml.training import worlds
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v3"
+MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v3-yearly"
 WORLDS = {211: worlds.CALIBRATION, 221: worlds.STRESS, 222: worlds.STRESS, 223: worlds.STRESS, 224: worlds.STRESS}
-HISTORY_CAP = 60  # what the backend sends and the deployed model was trained with
+HISTORY_CAP = schema.HISTORY_DAYS  # what the backend sends and the deployed model was trained with
 FIRST_FORECAST = date(2024, 7, 7)  # half a year of forecasts before the first evaluated week
 FIRST_SCORED, LAST_SCORED = date(2025, 1, 5), date(2025, 12, 1)
 SPARSE_RATE = 0.2  # below this mean_28 the service answers with the baseline, which takes no factors

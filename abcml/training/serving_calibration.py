@@ -1,6 +1,6 @@
 """Choices of the serving layer (fallback gate, confidence cuts), made on validation worlds and confirmed on stress worlds.
 
-Requests are built exactly like the backend does (60 days of history, true age, 28-day plan) and sent through the engine,
+Requests are built exactly like the backend does (up to 400 days of history, true age, 28-day plan) and sent through the engine,
 so these numbers describe the deployed path rather than the offline frames. Locked worlds are never opened.
 """
 
@@ -10,12 +10,14 @@ from pathlib import Path
 
 import numpy as np
 
+from abcml.features import schema
 from abcml.model.calibration import is_eventful
 from abcml.serving import app as v2_api
 from abcml.serving.schemas import RequestV2
 from abcml.training import worlds
 
-HISTORY = 60
+HISTORY = schema.HISTORY_DAYS  # what the backend sends (60 days until 2026-12-21)
+FIRST_ORIGIN = 60  # first origin tried; the period filter below decides
 ORIGIN_STEP = 28
 MAX_SKUS = 200
 GATE_RATIOS = (None, 1.0, 1.15, 1.3, 1.5, 2.0)
@@ -42,7 +44,7 @@ def collect(root: Path, engine, purpose: str, seed: int) -> list:
     first_day, last_day = worlds.PERIODS[purpose]
     rng = np.random.default_rng(seed)
     rows = []
-    for origin in range(HISTORY, len(dates) - 28, ORIGIN_STEP):
+    for origin in range(FIRST_ORIGIN, len(dates) - 28, ORIGIN_STEP):
         if not first_day <= dates[origin] <= last_day:
             continue
         listed = np.flatnonzero(ds["listed"][:, origin - 1] & (ds["listed"][:, origin - 1 - 27:origin].sum(axis=1) >= 28))

@@ -147,20 +147,21 @@ Cấu hình `FORECAST_RESEARCH_TOKEN` trong `abc-backend\.env` (chữ, số, g�
 .\start-service.ps1
 ```
 
-Script nạp model v2 `artifacts\models\v2-deploy-synthetic-v3` qua `MODEL_V2_DIR` (bắt buộc) và, nếu có, model v1
+Script nạp model v2 `artifacts\models\v2-deploy-synthetic-v3-yearly` qua `MODEL_V2_DIR` (bắt buộc) và, nếu có, model v1
 `artifacts\run-next-day-42` (hoặc `artifacts\run-42`) qua `MODEL_DIR`. Backend cần `FORECAST_RESEARCH_URL=http://127.0.0.1:8001`,
 cùng token, và `FORECAST_SERVICE_API=v2` (mặc định) hoặc `v1` để quay lại ngay. Chỉ chấp nhận loopback.
 
 Model triển khai huấn luyện lại bằng (khoảng 10 phút; chỉ dùng thế giới train, validation và calibration):
 
 ```powershell
-.\.venv\Scripts\python.exe -m abcml.training deploy-train --out artifacts\models\v2-deploy-synthetic-v3
-.\.venv\Scripts\python.exe -m abcml.training serving-calibrate --out artifacts\models\v2-deploy-synthetic-v3   # ngưỡng độ tin cậy, kiểm tra fallback
+.\.venv\Scripts\python.exe -m abcml.training deploy-train --out artifacts\models\v2-deploy-synthetic-v3-yearly
+.\.venv\Scripts\python.exe -m abcml.training serving-calibrate --out artifacts\models\v2-deploy-synthetic-v3-yearly   # ngưỡng độ tin cậy, kiểm tra fallback
 .\.venv\Scripts\python.exe tools\smoke_v2.py                                                                   # kiểm tra nhanh và đo độ trễ 200 SKU
 ```
 
-Model triển khai thấy đúng như backend: 60 ngày lịch sử cộng tuổi thật của sản phẩm, không dùng `category_id`/`sector_id` và
-nhóm đặc trưng cùng kỳ năm trước. Kết quả thí nghiệm chọn cấu hình: mục 5 của [docs/roadmap.md](docs/roadmap.md).
+Model triển khai thấy đúng như backend: tối đa 400 ngày lịch sử cộng tuổi thật của sản phẩm, có nhóm đặc trưng cùng kỳ năm trước
+(trống khi chưa đủ một năm), không dùng `category_id`/`sector_id`. Bản cũ `v2-deploy-synthetic-v3` (60 ngày, không có cùng kỳ năm trước)
+vẫn giữ trong `artifacts\models` để quay lại. Kết quả thí nghiệm chọn cấu hình: mục 5 của [docs/roadmap.md](docs/roadmap.md).
 `serving.json` cạnh artifact (không có checksum) giữ ngưỡng độ tin cậy `confidence_cuts` và `gate_ratio` (tắt: backtest từng SKU không giúp ích).
 
 ### API v2

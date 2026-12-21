@@ -74,12 +74,15 @@ dự báo mô tả **số bán quan sát của cửa sổ không hết hàng**, 
 - Luôn ghi nhận "huấn luyện trên dữ liệu mô phỏng" trong tài liệu kỹ thuật, model card và `metadata.dataset_kind` của kết quả (giao diện sản phẩm demo không hiển thị nhãn này theo quyết định của chủ đồ án; phải nêu khi bảo vệ) và để chủ cửa hàng duyệt đơn nhập.
 - Theo dõi sai số thực so với dự báo và so sánh với `mean_28` theo từng nhóm hàng; nếu model không tốt hơn thì tự động quay về baseline.
 
-## 8. Bản triển khai (`v2-deploy-synthetic-v3`)
+## 8. Bản triển khai (`v2-deploy-synthetic-v3-yearly`, từ 2026-12-21)
 
 Ứng dụng chạy bản `deploy` của cùng cấu hình V4 (không phải "model A" ở trên): huấn luyện với đúng những gì backend thấy.
 
-- **Lịch sử cắt 60 ngày** (`SALES_WINDOW_DAYS`), tuổi sản phẩm (`days_listed`) vẫn là tuổi thật. Thí nghiệm trên validation và stress: cắt 60, 120 hay 400 ngày chênh nhau dưới 0,2 điểm phần trăm lợi ích.
-- **Bỏ `category_id`, `sector_id` và nhóm cùng kỳ năm trước:** cây danh mục thật khác tên nhóm mô phỏng; mất khoảng 1,3 điểm lợi ích so với đặc trưng đầy đủ (chủ yếu do danh mục).
+- **Lịch sử tối đa 400 ngày** (backend gửi `FORECAST_HISTORY_DAYS` = 400, mặt hàng mới gửi đúng số ngày đã bán), tuổi sản phẩm (`days_listed`) vẫn là tuổi thật.
+- **Có nhóm cùng kỳ năm trước** (`lag364_*`) để chuẩn bị cho mùa vụ: mặt hàng chưa đủ một năm để trống nhóm này, như các chuỗi non trong lúc huấn luyện. Thí nghiệm trên validation và stress (cùng 400 ngày, chỉ khác nhóm này): WAPE 7 / 14 / 28 ngày 41,0 → 40,9%, 32,4 → 32,2%, 28,9 → 28,3%; tốt hơn ở 6/6 thế giới với tầm 28 ngày. Thế giới mô phỏng có mùa vụ đều đặn và hầu hết đủ hơn một năm lịch sử, nên đây là mức trần; cửa hàng thật dưới một năm chưa được lợi.
+- **Bỏ `category_id`, `sector_id`:** cây danh mục thật khác tên nhóm mô phỏng; mất khoảng 1 điểm lợi ích so với đặc trưng đầy đủ.
+- **Chạy khô qua đường API** (validation 201–202 danh nghĩa, stress 221–222 lệch giả định; `artifacts/evaluation/integration-dry-run-report.json`), so với bản cũ `v2-deploy-synthetic-v3` (60 ngày, không cùng kỳ năm trước): lợi ích 7 ngày dịch chuyển 26,8 → 27,5% (221: 24,4 → 25,6%, 222: 30,8 → 31,1%), 28 ngày 33,9 → 35,7%; SKU thưa WAPE 72,5 → 70,4% (`mean_28` 72,8%); phủ P10–P90 80,3 / 79,5 / 78,9%; tỷ lệ đáp ứng +4,4 điểm. Ngưỡng độ tin cậy mới 0,84 và 1,24 (WAPE 14 ngày HIGH / MEDIUM / LOW 26% / 36% / 64% trên validation). Thế giới `integration` đã dùng một lần cho bản cũ nên không mở lại.
+- Bản trước (`v2-deploy-synthetic-v3`, 2026-12-01): lịch sử cắt 60 ngày, bỏ cả nhóm cùng kỳ năm trước; các số nghiệm thu một lần bên dưới là của bản này.
 - Lợi ích ở cửa sổ dịch chuyển 7 ngày trên validation: 23,3% so với `mean_28`; nghiệm thu một lần qua API trên thế giới integration: 24,4% (danh nghĩa), phủ P10–P90 80,6%, tỷ lệ đáp ứng +4,6 điểm; **SKU bán dưới 0,5 đơn vị/ngày không tốt hơn `mean_28`** (WAPE 82,6% so với 78,8%; một phần do cách chọn nhóm theo chính `mean_28`) — chi tiết mục 5.12 của roadmap.
 - **Fallback về `mean_28`:** dưới 28 ngày lịch sử, dưới 7 ngày sạch trong 28 ngày gần nhất, dưới 14 ngày sạch trong 56 ngày, `mean_28` dưới 0,2 đơn vị/ngày (`sparse_rate`, `LOW_VOLUME`; cải thiện nhỏ, xem roadmap 5.12), hoặc lịch ngoài 2019–2028. Ngưỡng "model kém hơn `mean_28` ở backtest riêng SKU" đã được thử (1,0 đến 2,0 lần) và **không giúp ích**, nên bị tắt.
 - **Độ tin cậy** HIGH/MEDIUM/LOW theo độ rộng tương đối P10–P90 của tổng 14 ngày (tercile trên validation); WAPE 14 ngày thực tế 26% / 45% / 110% trên cả validation và stress.

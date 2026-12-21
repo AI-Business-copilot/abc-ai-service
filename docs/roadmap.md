@@ -856,3 +856,10 @@ không cài vào hệ thống), `prisma db push`, seed demo, chạy `ai-forecast
 Để làm được, đã sửa script (thêm `--confirm-demo-reset` mà seed yêu cầu), chạy `prisma generate` (client sinh ra cũ hơn schema; sau đó `tsc --noEmit` toàn backend không còn lỗi) và bổ sung
 khẳng định cho v2 trong `ai-forecast.postgres-flow.test.cjs`: tạo khuyến mãi 20% toàn cửa hàng (5 ngày) và 2 ngày nghỉ trong cơ sở dữ liệu; kết quả lưu có 28 ngày dự báo, phân vị, ngày nghỉ bằng 0,
 và driver `promotion` (+26,7% cho 14 ngày) và `closure` (−9,1%) từ chính truy vấn khuyến mãi và cài đặt của backend. Truy vấn snapshot mới (mức giảm giá lịch sử, danh mục) chạy đúng trên PostgreSQL.
+
+### Bổ sung 2026-12-21: mô hình triển khai có cùng kỳ năm trước
+
+- Lý do: chuẩn bị cho mùa vụ. Bản `v2-deploy-synthetic-v3` bỏ nhóm `yearly` và chỉ thấy 60 ngày nên không thể dùng số bán năm trước.
+- Thí nghiệm (validation + stress, 400 ngày, chỉ khác nhóm `yearly`): WAPE 28 ngày 28,9 → 28,3%, 7 ngày 41,0 → 40,9%.
+- Bản mới `v2-deploy-synthetic-v3-yearly` (`V4-deploy-yearly`, `history_cap` 400); `serving-calibrate` và `integration-dry-run` chạy với lịch sử 400 ngày; ngưỡng độ tin cậy 0,84 / 1,24.
+- Chạy khô đạt cả 6 điều kiện, lợi ích 7 ngày dịch chuyển 26,8 → 27,5%; chi tiết ở mục 8 của model card. Backend gửi tối đa 400 ngày (`FORECAST_HISTORY_DAYS`).

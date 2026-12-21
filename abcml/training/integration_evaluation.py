@@ -1,6 +1,6 @@
 """One-shot acceptance of the deployed model through the v2 API path on the locked integration worlds.
 
-Requests are built like the backend does (60 days of history, true age, 28-day plan of discounts and opening days),
+Requests are built like the backend does (up to 400 days of history, true age, 28-day plan of discounts and opening days),
 answered by the serving engine, and scored with the same windows, groups and replenishment replay as the Phase 4 test run.
 The registered criteria are in docs/roadmap.md (5.9). Nothing here may be used to change the model or the serving settings.
 """
@@ -20,7 +20,7 @@ from abcml.training import business, evaluate, evaluation, experiments, final_ev
 
 ACCESS_FILE = "integration-access.json"
 HORIZON = schema.HORIZON
-HISTORY_CAP = 60
+HISTORY_CAP = None  # the backend sends the model's full window (it sent 60 days at the one-shot run of 2026-12-01)
 QUANTILE_KEYS = [f"p{int(round(level * 100)):02d}" for level in LEVELS]
 SPARSE_RATE = 0.5  # units/day of the reference forecast below which a series counts as sparse
 _MEAN_28 = schema.FEATURE_NAMES.index("mean_28")
