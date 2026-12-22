@@ -3,7 +3,7 @@
 import numpy as np
 
 from abcml.simulator import config as cfg
-from abcml.simulator import factors, promotions
+from abcml.simulator import factors, pricing, promotions
 from abcml.simulator.dataset import SimDataset
 
 PACK_SIZE = 2
@@ -16,7 +16,9 @@ MAX_ARRIVAL_SLACK = 30
 
 
 def _streams(seed: int) -> dict:
-    names = ("world", "sku", "promo", "demand", "stock")
+    # Child streams depend only on their position, so "price" (added in sim-v4) and "season" (season holdout worlds) leave the
+    # earlier ones as they were.
+    names = ("world", "sku", "promo", "demand", "stock", "price", "season")
     return dict(zip(names, (np.random.default_rng(child) for child in np.random.SeedSequence(seed).spawn(len(names)))))
 
 
@@ -112,15 +114,21 @@ def generate(config: cfg.SimConfig) -> SimDataset:
 
     category = sku["category"]
     weekday = factors.weekday_factor(world, tables)[category]
-    season = factors.season_factor(world, tables)[category]
+    season = factors.season_factor(world, tables, config, streams["season"])[category]
     calendar = np.exp(factors.calendar_log_effect(
         world, tables, category, sku["sector"], sku["event_sensitivity"], config.effect_scale))
     discount, kind = promotions.schedule(
         streams["promo"], days, sku["product_category"], sku["sku_product"], config.promo_intensity)
     elasticity = world.elasticity[category] * sku["promo_sensitivity"] * config.effect_scale
     promo = promotions.multiplier(discount, elasticity)
+    products = len(sku["product_category"])
+    first_price = pricing.base_prices(streams["price"], products)
+    relative = pricing.schedule(streams["price"], products, config.days, config.price_change_rate)[sku["sku_product"]]
+    price_elasticity = cfg.PRICE_ELASTICITY * np.exp(
+        streams["price"].normal(0, cfg.PRICE_ELASTICITY_SPREAD, products))[sku["sku_product"]] * config.effect_scale
+    price = pricing.multiplier(relative, price_elasticity)
 
-    rate = sku["base_rate"][:, None] * weekday * season * calendar * promo * life * listed * store_open[None, :]
+    rate = sku["base_rate"][:, None] * weekday * season * calendar * promo * price * life * listed * store_open[None, :]
     dispersion = sku["dispersion"][:, None]
     latent = streams["demand"].negative_binomial(dispersion, dispersion / (dispersion + rate)).astype(np.int32)
     stock = _simulate_stock(streams["stock"], latent, listed, store_open, launch, sku)
@@ -142,6 +150,7 @@ def generate(config: cfg.SimConfig) -> SimDataset:
         "listed": listed,
         "discount": discount,
         "promo_kind": kind,
+        "regular_price": (first_price[sku["sku_product"]][:, None] * relative).astype(np.float32),
         "oracle_latent_demand": latent,
         "oracle_lost_demand": (latent - units).astype(np.int32),
         "oracle_rate": rate.astype(np.float32),
@@ -149,6 +158,7 @@ def generate(config: cfg.SimConfig) -> SimDataset:
         "oracle_season": season.astype(np.float32),
         "oracle_calendar": calendar.astype(np.float32),
         "oracle_promo": promo.astype(np.float32),
+        "oracle_price": price.astype(np.float32),
         "oracle_life": (life * listed).astype(np.float32),
     }
     dataset = SimDataset(config.to_dict() | {"closure_days": world.closure_days}, arrays)

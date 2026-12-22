@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_validator
 
 from abcml.features import schema
 from abcml.serving.adjustments import FactorAdjustments
@@ -11,6 +11,8 @@ from abcml.serving.adjustments import FactorAdjustments
 MAX_VARIANTS = 200
 MAX_HISTORY_DAYS = 730
 MAX_DISCOUNT = 0.9
+MAX_PRICE = 1_000_000_000  # list price per base unit, in the shop's currency
+MAX_GROUPS = 500
 
 
 class HistoryDay(BaseModel):
@@ -20,6 +22,7 @@ class HistoryDay(BaseModel):
     stockout: StrictBool | None = None  # null: the closing stock of that day cannot be verified
     discount: float | None = Field(default=None, ge=0, le=MAX_DISCOUNT)  # realised average discount, null = none
     store_open: StrictBool | None = None  # null = open
+    regular_price: float | None = Field(default=None, gt=0, le=MAX_PRICE)  # list price before discounts, null = unknown
 
 
 class PlanDay(BaseModel):
@@ -27,6 +30,42 @@ class PlanDay(BaseModel):
     date: date
     discount: float = Field(default=0.0, ge=0, le=MAX_DISCOUNT)  # planned effective discount of the day
     store_open: StrictBool = True
+    regular_price: float | None = Field(default=None, gt=0, le=MAX_PRICE)  # planned list price, null = the last known one
+
+
+class GroupDay(BaseModel):
+    """One day of a product group over the whole shop: units sold on clean days (listed, open, in stock, no discount) and
+    how many products such days counted."""
+
+    model_config = ConfigDict(extra="forbid")
+    date: date
+    units: float = Field(ge=0, le=1_000_000_000)
+    products: StrictInt = Field(ge=0, le=1_000_000)
+
+    @model_validator(mode="after")
+    def _units_need_products(self):
+        if self.products == 0 and self.units > 0:
+            raise ValueError("units need at least one product")
+        return self
+
+
+class GroupHistory(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    group_id: str = Field(min_length=1, max_length=100)
+    history: list[GroupDay] = Field(max_length=MAX_HISTORY_DAYS)
+
+    @field_validator("history")
+    @classmethod
+    def _distinct_days(cls, days: list) -> list:
+        if len({day.date for day in days}) != len(days):
+            raise ValueError("group history days must be distinct")
+        return days
+
+
+def _distinct_groups(groups: list) -> list:
+    if len({group.group_id for group in groups}) != len(groups):
+        raise ValueError("group ids must be distinct")
+    return groups
 
 
 class PastCorrections(BaseModel):
@@ -42,6 +81,7 @@ class VariantV2(BaseModel):
     model_config = ConfigDict(extra="forbid")
     variant_id: str = Field(min_length=1, max_length=100)
     category: str | None = Field(default=None, max_length=200)
+    group_id: str | None = Field(default=None, min_length=1, max_length=100)  # its entry in the request's `groups`
     age_days: int | None = Field(default=None, ge=0, le=100_000)  # true age when the history window is shorter
     history: list[HistoryDay] = Field(max_length=MAX_HISTORY_DAYS)
     plan: list[PlanDay] = Field(min_length=schema.HORIZON, max_length=schema.HORIZON)
@@ -66,19 +106,48 @@ class RequestV2(BaseModel):
     min_series_days: StrictInt = Field(default=28, ge=28, le=MAX_HISTORY_DAYS)
     calibration: CalibrationInput | None = None
     variants: list[VariantV2] = Field(min_length=1, max_length=MAX_VARIANTS)
+    # Daily totals of the product groups over the whole shop (not only these variants); left out by older backends.
+    groups: list[GroupHistory] = Field(default_factory=list, max_length=MAX_GROUPS)
+
+    @field_validator("groups")
+    @classmethod
+    def _distinct(cls, value: list) -> list:
+        return _distinct_groups(value)
 
 
 class PriceResponseRequest(BaseModel):
-    """What would sales be if the whole period were sold at each of these discounts? One variant, same history as predict.
+    """What would sales be if the whole period were sold at each of these discounts, or at each of these list prices?
+    One variant, same history as predict. Exactly one of `discounts` and `list_prices` is given.
 
-    The period starts at as_of + 2 (plan index 1): the backend's as_of is yesterday, so this is tomorrow."""
+    The period starts at as_of + 2 (plan index 1): the backend's as_of is yesterday, so this is tomorrow. A list price
+    holds from then on, as a lasting change of the price before discounts would."""
 
     model_config = ConfigDict(extra="forbid")
     request_id: str = Field(min_length=1, max_length=100)
     as_of: date
     days: Literal[7, 14, 28]
-    discounts: list[float] = Field(min_length=1, max_length=12)
+    discounts: list[float] = Field(default_factory=list, max_length=12)
+    list_prices: list[float] = Field(default_factory=list, max_length=12)
     variant: VariantV2
+    groups: list[GroupHistory] = Field(default_factory=list, max_length=MAX_GROUPS)
+
+    @field_validator("groups")
+    @classmethod
+    def _distinct(cls, value: list) -> list:
+        return _distinct_groups(value)
+
+    @field_validator("list_prices")
+    @classmethod
+    def _valid_list_prices(cls, values: list[float]) -> list[float]:
+        if any(not 0 < value <= MAX_PRICE for value in values) or len(set(values)) != len(values):
+            raise ValueError(f"list_prices must be distinct values in (0, {MAX_PRICE}]")
+        return values
+
+    @model_validator(mode="after")
+    def _one_kind(self):
+        if bool(self.discounts) == bool(self.list_prices):
+            raise ValueError("give either discounts or list_prices")
+        return self
 
     @field_validator("discounts")
     @classmethod

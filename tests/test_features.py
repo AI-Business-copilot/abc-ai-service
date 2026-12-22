@@ -7,8 +7,8 @@ import numpy as np
 
 from abcml import vn_calendar
 from abcml import features as ft
-from abcml.features import builder, history_features, promo_features, schema, splits
-from abcml.features.series import UNKNOWN_STOCKOUT, SeriesBatch
+from abcml.features import builder, group_features, history_features, price_features, promo_features, schema, splits
+from abcml.features.series import UNKNOWN_STOCKOUT, SeriesBatch, group_arrays as series_group_arrays
 from abcml.simulator import SimConfig, generate
 from abcml.simulator import config as sim_config
 from abcml.simulator.dataset import SimDataset
@@ -29,7 +29,7 @@ def make_batch(units=2.0, origin=date(2026, 3, 1), **changes) -> SeriesBatch:
 
 class SchemaTests(unittest.TestCase):
     def test_schema_is_consistent(self):
-        self.assertEqual(len(schema.FEATURE_NAMES), 74)
+        self.assertEqual(len(schema.FEATURE_NAMES), 85)
         self.assertEqual(schema.EVENT_COLUMNS, tuple(f"event_offset_{name}" for name in vn_calendar.EVENT_IDS))
         self.assertEqual(schema.CATEGORY_NAMES, tuple(category.name for category in sim_config.CATEGORIES))
         self.assertEqual(schema.SECTOR_NAMES, sim_config.SECTORS)
@@ -74,6 +74,49 @@ class PromoFeatureTests(unittest.TestCase):
         self.assertEqual(result["days_since_closed"][0, 5], 6)
         self.assertEqual(result["days_since_closed"][0, 10], 11)
         self.assertEqual(result["days_until_closed"][0, 11], schema.CLOSURE_CAP)
+
+
+class PriceFeatureTests(unittest.TestCase):
+    def test_a_change_in_the_history_and_one_in_the_plan(self):
+        history = np.full((1, L), 100.0)
+        history[0, L - 10:] = 110.0
+        plan = np.full((1, H), np.nan)
+        plan[0, 5:] = 121.0
+        out = price_features.price_features(history, plan)
+        mean28 = (18 * 100 + 10 * 110) / 28
+        self.assertAlmostEqual(out["price_ratio_28"][0], 110 / mean28)
+        self.assertAlmostEqual(out["price_ratio_56"][0], 110 / ((46 * 100 + 10 * 110) / 56))
+        np.testing.assert_allclose(out["future_price_ratio"][0, :5], 1.0)
+        np.testing.assert_allclose(out["future_price_ratio"][0, 5:], 1.1)
+        np.testing.assert_allclose(out["future_price_vs_28"][0, 5:], 121 / mean28)
+        np.testing.assert_array_equal(out["days_since_price_change"][0, :5], [10, 11, 12, 13, 14])
+        np.testing.assert_array_equal(out["days_since_price_change"][0, 5:8], [0, 1, 2])
+        np.testing.assert_allclose(out["last_price_change_pct"][0, :5], np.log(1.1), rtol=1e-6)
+        np.testing.assert_allclose(out["last_price_change_pct"][0, 5:], np.log(1.1), rtol=1e-6)
+
+    def test_unknown_prices_and_an_unchanged_price_are_neutral(self):
+        neutral = {"price_ratio_28": 1.0, "price_ratio_56": 1.0, "future_price_ratio": 1.0, "future_price_vs_28": 1.0,
+                   "days_since_price_change": price_features.SINCE_CAP, "last_price_change_pct": 0.0}
+        late = np.full((1, L), np.nan)
+        late[0, -40:] = 250_000.0  # first known 40 days ago: the start of the record is no change
+        gaps = np.full((1, L), 90.0)
+        gaps[0, ::3] = np.nan  # days without a known price keep the last one
+        for history in (np.full((1, L), np.nan), late, gaps, np.full((1, L), 90.0)):
+            out = price_features.price_features(history, np.full((1, H), np.nan))
+            for name, value in neutral.items():
+                np.testing.assert_allclose(np.broadcast_to(out[name], (1, H) if np.ndim(out[name]) == 2 else (1,)), value,
+                                           err_msg=name)
+
+    def test_an_old_change_is_forgotten_and_a_batch_without_prices_matches_one_with_a_constant_price(self):
+        history = np.full((1, L), 100.0)
+        history[0, :L - 200] = 80.0
+        out = price_features.price_features(history, np.full((1, H), np.nan))
+        np.testing.assert_array_equal(out["days_since_price_change"], price_features.SINCE_CAP)
+        np.testing.assert_array_equal(out["last_price_change_pct"], 0.0)
+        plain, _ = ft.compute_features(make_batch())
+        priced, _ = ft.compute_features(make_batch(regular_price=np.full((1, L), 150.0, dtype=np.float32),
+                                                   future_regular_price=np.full((1, H), 150.0, dtype=np.float32)))
+        np.testing.assert_array_equal(plain, priced)
 
 
 class HistoryFeatureTests(unittest.TestCase):
@@ -207,13 +250,46 @@ class DatasetFeatureTests(unittest.TestCase):
                         "store_open": bool(ds["store_open"][t])} for t in range(first, origin)]
             plan = [{"date": dates[t], "discount": float(ds["discount"][sku, t]), "store_open": bool(ds["store_open"][t])}
                     for t in range(origin, origin + H)]
-            payload = ft.batch_from_payload(dates[origin - 1], str(ds["category"][sku]), str(ds["sector"][sku]), history, plan)
+            group = builder.group_lookup_of(builder.group_totals(ds, str(ds["category"][sku]), origin))
+            payload = ft.batch_from_payload(dates[origin - 1], str(ds["category"][sku]), str(ds["sector"][sku]), history, plan,
+                                            group=group)
             expected, expected_base = ft.compute_features(view.batch(np.array([sku]), origin))
             actual, actual_base = ft.compute_features(payload)
             np.testing.assert_array_equal(actual, expected)
             np.testing.assert_array_equal(actual_base, expected_base)
             checked += 1
         self.assertGreater(checked, 20)
+
+    def test_service_payload_path_matches_training_path_with_list_price_changes(self):
+        ds = generate(SimConfig(products=12, variants_per_product=2, days=520, seed=11, price_change_rate=3.0))
+        dates = [date.fromisoformat(str(value)) for value in ds["dates"]]
+        price = ds["regular_price"]
+        for plan_known in (True, False):
+            view = builder.DatasetView(ds, price_plan=plan_known)
+            rng = np.random.default_rng(2)
+            checked = moved = 0
+            for _ in range(60):
+                sku, origin = int(rng.integers(0, ds.shape[0])), int(rng.integers(60, ds.shape[1] - H))
+                if view.listed_before(origin)[sku] < schema.MIN_HISTORY:
+                    continue
+                first = int(np.argmax(ds["listed"][sku]))
+                history = [{"date": dates[t], "units_sold": int(ds["units_sold"][sku, t]),
+                            "stockout": bool(ds["stockout"][sku, t]), "discount": float(ds["discount"][sku, t]),
+                            "store_open": bool(ds["store_open"][t]), "regular_price": float(price[sku, t])}
+                           for t in range(first, origin)]
+                plan = [{"date": dates[t], "discount": float(ds["discount"][sku, t]), "store_open": bool(ds["store_open"][t]),
+                         "regular_price": float(price[sku, t]) if plan_known else None} for t in range(origin, origin + H)]
+                group = builder.group_lookup_of(builder.group_totals(ds, str(ds["category"][sku]), origin))
+                payload = ft.batch_from_payload(dates[origin - 1], str(ds["category"][sku]), str(ds["sector"][sku]), history, plan,
+                                                group=group)
+                expected, _ = ft.compute_features(view.batch(np.array([sku]), origin))
+                actual, _ = ft.compute_features(payload)
+                np.testing.assert_allclose(actual, expected, rtol=1e-6)
+                since = actual[0, :, schema.FEATURE_NAMES.index("days_since_price_change")]
+                moved += bool((since < price_features.SINCE_CAP).any())
+                checked += 1
+            self.assertGreater(checked, 30)
+            self.assertGreater(moved, 5)
 
     def test_labels_and_masks(self):
         frame, ds = self.frame, self.ds
@@ -320,6 +396,66 @@ class DatasetFeatureTests(unittest.TestCase):
         joined = ft.concatenate([self.frame, other])
         self.assertEqual(len(joined), len(self.frame) + len(other))
         self.assertEqual(set(joined.meta["world_id"].tolist()), {0, 1})
+
+
+class GroupFeatureTests(unittest.TestCase):
+    """The season of a product group a year ago, per product-day of the group's clean days."""
+
+    origin = date(2026, 10, 21)
+    lag = L - group_features.LAG_DAYS
+
+    def group(self, rate, products=10.0):
+        products = np.broadcast_to(np.asarray(products, dtype=np.float64), (L,)).copy()
+        return (np.asarray(rate, dtype=np.float64) * products)[None, :], products[None, :]
+
+    def test_a_group_that_added_products_is_not_read_as_a_busier_season(self):
+        products = np.full(L, 10.0)
+        products[self.lag - 3:] = 20.0  # twice the products from the same date a year ago on, each selling as before
+        units, count = self.group(np.ones(L), products)
+        result = group_features.group_features(self.origin, units, count)
+        np.testing.assert_allclose(result["group_lag364_ratio"][0], 1.0)
+        self.assertAlmostEqual(result["group_lag364_products"][0], 10.0)
+
+    def test_the_season_a_year_ago_is_read_and_pulled_towards_no_change_when_thin(self):
+        rate = np.ones(L)
+        rate[self.lag - 3:self.lag + 4] = 1.5  # the week around the same date a year ago sold half again per product
+        units, count = self.group(rate)
+        ratio = group_features.group_features(self.origin, units, count)["group_lag364_ratio"][0, 0]
+        self.assertAlmostEqual(ratio, (70 * 1.5 + 7) / 77)  # 70 product-days in the window, 7 pseudo ones at the old rate
+        thin_units, thin_count = self.group(rate, products=1.0)
+        thin = group_features.group_features(self.origin, thin_units, thin_count)["group_lag364_ratio"][0, 0]
+        self.assertTrue(1.0 < thin < ratio)
+
+    def test_without_group_data_the_features_are_missing(self):
+        result = group_features.group_features(self.origin, np.zeros((1, L)), np.zeros((1, L)))
+        for name in ("group_lag364_ratio", "group_lag364_ratio_noevent", "group_lag364_products", "group_recent_ratio"):
+            self.assertTrue(np.isnan(result[name]).all(), name)
+        self.assertTrue((result["group_lag364_days"] == 0).all())
+
+    def test_event_days_are_left_out_of_the_noevent_ratio(self):
+        mask = group_features.event_mask(self.origin)
+        self.assertTrue(mask.any() and not mask.all())
+        rate = np.where(mask, 3.0, 1.0)  # every event day sold three times as much, nothing else changed
+        result = group_features.group_features(self.origin, *self.group(rate))
+        plain = result["group_lag364_ratio_noevent"]
+        self.assertTrue(np.isfinite(plain).any())
+        np.testing.assert_allclose(plain[np.isfinite(plain)], 1.0)
+        self.assertGreater(np.nanmax(np.abs(result["group_lag364_ratio"] - 1)), 0.1)
+
+    def test_the_training_view_reads_the_group_totals_a_backend_would_send(self):
+        ds = generate(SimConfig(products=12, variants_per_product=2, days=520, seed=4))
+        origin = 480
+        for cap in (None, 300):
+            view = builder.DatasetView(ds, history_cap=cap)
+            sku = int(np.flatnonzero(view.listed_before(origin) > 0)[0])
+            batch = view.batch(np.array([sku]), origin)
+            rows = builder.group_totals(ds, str(ds["category"][sku]), origin, cap or L)
+            units, products = series_group_arrays(date.fromisoformat(rows[-1]["date"]), builder.group_lookup_of(rows))
+            np.testing.assert_allclose(batch.group_units[0], units)
+            np.testing.assert_array_equal(batch.group_products[0], products)
+            if cap:
+                self.assertTrue((batch.group_products[0, :L - cap] == 0).all())
+            self.assertGreater(batch.group_products[0].sum(), batch.listed[0].sum())  # the whole group, not the one SKU
 
 
 if __name__ == "__main__":

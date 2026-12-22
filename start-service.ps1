@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
-$modelV2 = Join-Path $PSScriptRoot 'artifacts\models\v2-deploy-synthetic-v3-yearly'
+$modelV2 = Join-Path $PSScriptRoot 'artifacts\models\v2-deploy-synthetic-v4-price'
 $model = Join-Path $PSScriptRoot 'artifacts\run-next-day-42'
 $legacyModel = Join-Path $PSScriptRoot 'artifacts\run-42'
 $backendEnv = Join-Path $PSScriptRoot '..\abc-backend\.env'

@@ -5,7 +5,10 @@ import json
 
 from abcml import vn_calendar
 
-SCHEMA_VERSION = "features-v1"
+SCHEMA_VERSION = "features-v3"  # v2 (2026-12-21): list price features; v3 (2026-12-22): group season features
+# Older schemas whose models this code still serves: v3 only added the group_season group, every v2 feature is computed as
+# before, so a v2 model reads its own columns by name.
+READABLE_VERSIONS = ("features-v2",)
 HORIZON = 28  # days forecast after the origin
 HISTORY_DAYS = 400  # fixed window; shorter histories are left-padded as "not listed"
 MIN_HISTORY = 28  # minimum listed days before an origin, same as the service
@@ -48,6 +51,9 @@ FEATURE_GROUPS = {
     ),
     "static": ("category_id", "sector_id", "days_listed"),
     "yearly": ("lag364_mean_7", "lag364_level", "lag364_ratio"),
+    # The product's group a year ago (and this past week), from the group's daily totals the backend sends.
+    "group_season": ("group_lag364_ratio", "group_lag364_ratio_noevent", "group_lag364_products", "group_lag364_days",
+                     "group_recent_ratio"),
     "calendar": ("horizon_step",) + CALENDAR_COLUMNS,
     "event": EVENT_COLUMNS,
     "closure": ("days_since_closed", "days_until_closed"),
@@ -55,18 +61,20 @@ FEATURE_GROUPS = {
         "discount", "promo_run_length", "promo_days_left", "days_since_promo_end", "last_promo_depth",
         "days_to_next_promo", "next_promo_depth", "mean_discount_horizon",
     ),
+    "price_hist": ("price_ratio_28", "price_ratio_56"),
+    "price_future": ("future_price_ratio", "future_price_vs_28", "days_since_price_change", "last_price_change_pct"),
 }
 # Groups computed from information known about the forecast window itself.
-FUTURE_GROUPS = ("calendar", "event", "closure", "promo_future")
+FUTURE_GROUPS = ("calendar", "event", "closure", "promo_future", "price_future")
 FEATURE_NAMES = tuple(name for names in FEATURE_GROUPS.values() for name in names)
 CATEGORICAL_FEATURES = ("category_id", "sector_id")
 NEVER_MISSING = (
     "baseline_all", "baseline_nonpromo", "baseline_count", "nonpromo_count", "clean_count_28",
     "days_since_sale", "days_since_stockout", "stockout_share_28", "hist_promo_share_28", "hist_mean_discount_28",
-    "promo_uplift_n", "same_weekday_count", "category_id", "sector_id", "days_listed",
+    "promo_uplift_n", "same_weekday_count", "category_id", "sector_id", "days_listed", "group_lag364_days",
     "days_since_closed", "days_until_closed", "discount", "promo_run_length", "promo_days_left",
     "mean_discount_horizon",
-) + FEATURE_GROUPS["calendar"]
+) + FEATURE_GROUPS["calendar"] + FEATURE_GROUPS["price_hist"] + FEATURE_GROUPS["price_future"]
 
 if len(set(FEATURE_NAMES)) != len(FEATURE_NAMES):
     raise RuntimeError("duplicate feature names")

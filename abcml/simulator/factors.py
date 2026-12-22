@@ -83,6 +83,7 @@ def calendar_tables(days: list, closure_days: int) -> dict:
         "salary": np.array([5 <= day.day <= 10 for day in days]),
         "weekday": np.array([day.weekday() for day in days]),
         "day_of_year": np.array([day.timetuple().tm_yday for day in days]),
+        "year": np.array([day.year for day in days]),
         "store_open": ~((tet_offsets >= -1) & (tet_offsets <= closure_days - 2)),
     }
 
@@ -91,9 +92,27 @@ def weekday_factor(world: World, tables: dict) -> np.ndarray:
     return world.weekday[:, tables["weekday"]]
 
 
-def season_factor(world: World, tables: dict) -> np.ndarray:
-    phase = 2 * np.pi * (tables["day_of_year"][None, :] - world.season_peak[:, None]) / 365.25
-    return 1 + world.season_amp[:, None] * np.cos(phase)
+def season_factor(world: World, tables: dict, config: cfg.SimConfig | None = None, rng: np.random.Generator | None = None) -> np.ndarray:
+    default = config is None or (config.season_shape == "cosine" and config.season_amp_scale == 1.0
+                                 and config.season_peak_shift == 0 and config.season_year_jitter == 0)
+    if default:
+        phase = 2 * np.pi * (tables["day_of_year"][None, :] - world.season_peak[:, None]) / 365.25
+        return 1 + world.season_amp[:, None] * np.cos(phase)
+    shift = np.full(len(tables["day_of_year"]), float(config.season_peak_shift))
+    if config.season_year_jitter > 0:
+        # One random shift per year, moving smoothly from one year's middle to the next.
+        years = np.arange(tables["year"].min() - 1, tables["year"].max() + 2)
+        offsets = rng.normal(0, config.season_year_jitter, len(years))
+        position = tables["year"] + (tables["day_of_year"] - 183) / 365.25
+        shift += np.interp(position, years, offsets)
+    phase = 2 * np.pi * (tables["day_of_year"][None, :] - world.season_peak[:, None] - shift[None, :]) / 365.25
+    wave = np.cos(phase)
+    if config.season_shape == "abrupt":
+        wave = np.tanh(4 * wave) / np.tanh(4)
+    elif config.season_shape == "plateau":
+        wave = np.clip(1.6 * wave, -1, 1)
+    amplitude = np.minimum(world.season_amp * config.season_amp_scale, 0.8)
+    return 1 + amplitude[:, None] * wave
 
 
 def calendar_log_effect(world: World, tables: dict, category: np.ndarray, sector: np.ndarray,

@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "dist" / "deploy"
 FILES = ["Dockerfile", ".dockerignore", "requirements.txt", "service.py", "features.py", "forecast_core.py"]
-FOLDERS = ["abcml", "artifacts/models/v2-deploy-synthetic-v3-yearly", "artifacts/run-next-day-42"]
+FOLDERS = ["abcml", "artifacts/models/v2-deploy-synthetic-v4-price", "artifacts/run-next-day-42"]
 README = """# abc-ml forecast (bản deploy)
 
 Dịch vụ dự báo bán hàng của AI Business Copilot, build sẵn từ repo `abc-ai-service` bằng `tools/build_deploy.py`

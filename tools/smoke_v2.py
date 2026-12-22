@@ -39,7 +39,7 @@ def build_request(ds, origin: int, count: int, history: int = 60) -> dict:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url")
-    parser.add_argument("--model", default=str(ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v3-yearly"))
+    parser.add_argument("--model", default=str(ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v4-price"))
     parser.add_argument("--count", type=int, default=200)
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()

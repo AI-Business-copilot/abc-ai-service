@@ -6,7 +6,7 @@ from datetime import date, timedelta
 import numpy as np
 
 from abcml import vn_calendar
-from abcml.features import schema
+from abcml.features import price_features, schema
 from abcml.features.compute import compute_features
 from abcml.features.history_baselines import history_rates
 from abcml.features.level_baselines import reference_ready, weekday_daily
@@ -27,6 +27,49 @@ BACKTEST_STEP = 7
 MIN_SCORED_DAYS = 4
 MIN_HISTORY_DAYS = schema.MIN_HISTORY
 DRIVER_MIN_EFFECT = 0.03
+# A list price more than this far from today's is simulated at this distance: the training worlds change a price by at
+# most 20% at a time.
+MAX_TRAINED_PRICE_STEP = 0.2
+PRICE_COLUMNS = ("price_ratio_28", "price_ratio_56", "future_price_ratio", "future_price_vs_28", "days_since_price_change",
+                 "last_price_change_pct")
+
+
+
+def price_moved(features: np.ndarray) -> np.ndarray:
+    """Series whose list price features are not those of a price that never changed, on any forecast day."""
+    names = {name: position for position, name in enumerate(schema.FEATURE_NAMES)}
+    columns = features[:, :, [names[name] for name in PRICE_COLUMNS]]
+    neutral = np.array([1.0, 1.0, 1.0, 1.0, price_features.SINCE_CAP, 0.0])
+    return (np.abs(columns - neutral) > 1e-9).any(axis=(1, 2))
+
+
+def last_price_change(history: np.ndarray, plan: np.ndarray, origin: date) -> dict | None:
+    """The newest change of the list price over the history and the plan of one series: its first day and the prices
+    before and after; None when the known prices never change. Unknown days do not break a run of the same price."""
+    prices = np.concatenate([history, plan]).astype(np.float64)
+    known = np.flatnonzero(prices > 0)
+    if known.size < 2:
+        return None
+    steps = np.abs(np.diff(np.log(prices[known]))) > price_features.CHANGE_TOLERANCE
+    if not steps.any():
+        return None
+    after = int(np.flatnonzero(steps)[-1]) + 1
+    day = origin + timedelta(days=int(known[after]) - history.size)
+    return {"change_date": day.isoformat(), "from_price": float(prices[known[after - 1]]), "to_price": float(prices[known[after]])}
+
+
+def current_price(batch: SeriesBatch) -> float | None:
+    """Today's list price: the plan's first day, else the last known one of the history; None when neither is known."""
+    planned = float(batch.future_regular_price[0, 0])
+    if planned > 0:
+        return planned
+    known = batch.regular_price[0][batch.regular_price[0] > 0]
+    return float(known[-1]) if known.size else None
+
+
+def group_lookup(groups: list) -> dict:
+    """{group_id: {date: (units, products)}} of a request's group totals."""
+    return {group.group_id: {day.date: (day.units, day.products) for day in group.history} for group in groups}
 
 
 @dataclass(frozen=True)
@@ -41,11 +84,17 @@ class EngineConfig:
 
 
 def _plan_row(day) -> dict:
-    return {"date": day.date, "discount": day.discount, "store_open": day.store_open}
+    return {"date": day.date, "discount": day.discount, "store_open": day.store_open, "regular_price": day.regular_price}
 
 
 def _history_as_plan(day) -> dict:
-    return {"date": day.date, "discount": day.discount or 0.0, "store_open": True if day.store_open is None else day.store_open}
+    return {"date": day.date, "discount": day.discount or 0.0, "store_open": True if day.store_open is None else day.store_open,
+            "regular_price": day.regular_price}
+
+
+def _history_row(day) -> dict:
+    return {"date": day.date, "units_sold": day.units_sold, "stockout": day.stockout, "discount": day.discount,
+            "store_open": day.store_open, "regular_price": day.regular_price}
 
 
 def _clean(day) -> bool:
@@ -108,7 +157,7 @@ class Engine:
         origin, last = as_of + timedelta(days=1), as_of + timedelta(days=schema.HORIZON)
         return vn_calendar.SUPPORTED_FIRST <= origin and last <= vn_calendar.SUPPORTED_LAST
 
-    def _prepare(self, variant, as_of: date, min_days: int) -> dict:
+    def _prepare(self, variant, as_of: date, min_days: int, groups: dict | None = None) -> dict:
         """Validate one variant; returns {"result": ...} when it cannot be forecast, else {"batch": ..., "warnings": ...}."""
         history = variant.history
         if not history:
@@ -135,10 +184,11 @@ class Engine:
                 if "PROMOTION_DEPTH_CLIPPED" not in warnings:
                     warnings.append("PROMOTION_DEPTH_CLIPPED")
             plan.append(row)
-        rows = [{"date": day.date, "units_sold": day.units_sold, "stockout": day.stockout, "discount": day.discount,
-                 "store_open": day.store_open} for day in history]
-        batch = batch_from_payload(as_of, variant.category, schema.CATEGORY_SECTORS.get(variant.category), rows, plan, variant.age_days)
-        return {"batch": batch, "plan": plan, "warnings": warnings, "history": history, "variant": variant}
+        rows = [_history_row(day) for day in history]
+        group = (groups or {}).get(variant.group_id) if variant.group_id else None
+        batch = batch_from_payload(as_of, variant.category, schema.CATEGORY_SECTORS.get(variant.category), rows, plan, variant.age_days,
+                                   group)
+        return {"batch": batch, "plan": plan, "warnings": warnings, "history": history, "variant": variant, "group": group}
 
     # ------------------------------------------------------------------ backtest
     def _backtest(self, prepared: list, as_of: date) -> list:
@@ -162,11 +212,10 @@ class Engine:
                 # The horizon after the cut: the days already lived as they really were, then the plan; past four windows the
                 # lived days alone fill it.
                 future = ([_history_as_plan(day) for day in history[cut:]] + list(item["plan"]))[:schema.HORIZON]
-                rows = [{"date": day.date, "units_sold": day.units_sold, "stockout": day.stockout, "discount": day.discount,
-                         "store_open": day.store_open} for day in history[:cut]]
+                rows = [_history_row(day) for day in history[:cut]]
                 category = item["variant"].category
                 batch = batch_from_payload(history[cut - 1].date, category, schema.CATEGORY_SECTORS.get(category), rows, future,
-                                           item["variant"].age_days)
+                                           item["variant"].age_days, item["group"])
                 sold = sum(day.units_sold for day, counted in zip(window, scored) if counted)
                 members.append((index, batch, sold, history[cut - 1].date, scored))
             if not members:
@@ -226,6 +275,8 @@ class Engine:
         share. Each is credited the average of the two orders (its Shapley value), so the shares add up to what the two did
         together; `overlap_days` counts the promotion days the event also moved, where the split is the model's estimate.
         Promotion is measured on the first 14 days (the replenishment horizon); events and closures on all 28.
+        `price` is what the list price features moved: the forecast against the same one made as if the price had never
+        changed (a recent change, or a planned one), on the first 14 days like promotion. It is not part of the split.
         """
         skus, horizon = batch.skus, schema.HORIZON
         _, baseline = compute_features(batch)
@@ -258,6 +309,13 @@ class Engine:
             without_promo, neither = counterfactual(promo_off, batch.future_open), without_events_of(promo_off)
         if closed.any():
             without_open = self.predictor.daily(SeriesBatch(**{**batch.__dict__, "future_open": np.ones_like(batch.future_open)}))[1]
+        priced = price_moved(features)
+        without_price = None
+        if priced.any():
+            unknown = {"regular_price": np.full_like(batch.regular_price, np.nan),
+                       "future_regular_price": np.full_like(batch.future_regular_price, np.nan)}
+            unpriced, _ = compute_features(SeriesBatch(**{**batch.__dict__, **unknown}))
+            without_price = counterfactual(unpriced, batch.future_open)
         results = []
         for row in range(skus):
             drivers = []
@@ -286,6 +344,14 @@ class Engine:
                     drivers.append(driver)
             if closed[row] and without_open[row].sum() > 0:
                 drivers.append({"key": "closure", "effect": float(total28 / without_open[row].sum() - 1)})
+            if priced[row]:
+                unchanged14 = served(without_price, row, batch.future_discount, True)[:14].sum()
+                if unchanged14 > 0 and abs(total14 / unchanged14 - 1) >= DRIVER_MIN_EFFECT:
+                    driver = {"key": "price", "effect": float(total14 / unchanged14 - 1)}
+                    change = last_price_change(batch.regular_price[row], batch.future_regular_price[row], origin)
+                    if change:
+                        driver.update(change)
+                    drivers.append(driver)
             results.append(sorted(drivers, key=lambda item: -abs(item["effect"])))
         return results
 
@@ -310,7 +376,7 @@ class Engine:
                 "model_version": self.model_version, "days": request.days}
         if not self._supported(as_of):
             return {**head, "status": "UNAVAILABLE", "reason": "CALENDAR_UNSUPPORTED"}
-        prepared = self._prepare(request.variant, as_of, 28)
+        prepared = self._prepare(request.variant, as_of, 28, group_lookup(request.groups))
         if "result" in prepared:
             outcome = prepared["result"]
             return {**head, "status": "UNAVAILABLE", "reason": outcome.get("reason") or "INVALID_HISTORY"}
@@ -318,13 +384,32 @@ class Engine:
         start = 1
         end = min(start + request.days, horizon)
         beyond = start + request.days - end  # days after the 28-day plan reuse its last day, like next_day_forecast
-        levels = sorted(set(request.discounts) | {0.0})
-        applied = [min(level, MAX_TRAINED_DISCOUNT) for level in levels]
+        by_price = bool(request.list_prices)
         variants = []
-        for rate in applied:
-            discount = batch.future_discount.copy()
-            discount[:, start:end] = rate
-            variants.append(replace(batch, future_discount=discount))
+        if by_price:
+            current = current_price(batch)
+            if current is None:
+                return {**head, "status": "UNAVAILABLE", "reason": "PRICE_UNKNOWN"}
+            levels = sorted(set(request.list_prices) | {current})
+            low, high = current * (1 - MAX_TRAINED_PRICE_STEP), current * (1 + MAX_TRAINED_PRICE_STEP)
+            applied = [min(max(level, low), high) for level in levels]
+            for price in applied:
+                planned = batch.future_regular_price.copy()
+                planned[:, start:] = price  # a lasting change: it holds past the period too
+                variants.append(replace(batch, future_regular_price=planned))
+            zero = levels.index(current)
+            clipped = levels[0] < low or levels[-1] > high
+            moved = np.abs(np.array(applied) / current - 1) > 1e-9
+        else:
+            levels = sorted(set(request.discounts) | {0.0})
+            applied = [min(level, MAX_TRAINED_DISCOUNT) for level in levels]
+            for rate in applied:
+                discount = batch.future_discount.copy()
+                discount[:, start:end] = rate
+                variants.append(replace(batch, future_discount=discount))
+            zero = levels.index(0.0)
+            clipped = max(levels) > MAX_TRAINED_DISCOUNT
+            moved = np.array(applied) > 0
         stacked = stack_batches(variants)
         _, daily = self.predictor.daily(stacked)
         # The shop's corrections follow each discount: a promotion factor only lifts the days the discount is deep enough.
@@ -335,8 +420,8 @@ class Engine:
         # The shop's promotion factor is one number measured on its own promotions (mostly 15-25% off); below 1 it can put a
         # shallow discount under keeping the price. A deeper discount never sells less: it takes at least what a shallower
         # one (or none) does, so where the shop's promotions did not lift sales a light discount reads as adding nothing.
-        model_total = np.maximum.accumulate(model_total)
-        zero = levels.index(0.0)
+        # A higher list price, likewise, never sells more than a lower one.
+        model_total = np.minimum.accumulate(model_total) if by_price else np.maximum.accumulate(model_total)
         reference = history_rates(stack_batches([batch]))["mean_28"][0]
         open_days = batch.future_open[0, start:end].sum() + batch.future_open[0, horizon - 1] * beyond
         clean56 = sum(_clean(day) for day in history[-56:])
@@ -347,7 +432,7 @@ class Engine:
             reason = "LOW_VOLUME"
         ratio = model_total / model_total[zero] if model_total[zero] > 0 else np.ones_like(model_total)
         units = model_total if reason == "MODEL" else float(reference * open_days) * ratio
-        eventful = (np.array(applied) > 0) | bool((~batch.future_open[0, start:end]).any())
+        eventful = moved | bool((~batch.future_open[0, start:end]).any())
         bands = np.zeros((len(levels), 2))
         if self.predictor.calibration is not None:
             matrix = self.predictor.calibration.quantiles(request.days, units, eventful)
@@ -355,9 +440,10 @@ class Engine:
             bands = np.stack([matrix[:, lows], matrix[:, highs]], axis=1)
         return {
             **head, "status": "OK", "model": MODEL_NAME if reason == "MODEL" else FALLBACK_NAME, "selection_reason": reason,
-            "clipped": bool(max(levels) > MAX_TRAINED_DISCOUNT), "series_days": len(history), "warnings": prepared["warnings"],
-            "levels": [{"discount": level, "units": float(units[i]), "uplift": float(ratio[i] - 1), "low": float(bands[i, 0]), "high": float(bands[i, 1])}
-                       for i, level in enumerate(levels)],
+            "clipped": bool(clipped), "series_days": len(history), "warnings": prepared["warnings"],
+            "levels": [{"list_price" if by_price else "discount": level, "units": float(units[i]), "uplift": float(ratio[i] - 1),
+                        "low": float(bands[i, 0]), "high": float(bands[i, 1])} for i, level in enumerate(levels)],
+            **({"current_price": current} if by_price else {}),
         }
 
     # ------------------------------------------------------------------ main entry
@@ -365,7 +451,8 @@ class Engine:
         as_of = request.as_of
         scale = request.calibration.scale if request.calibration else 1.0
         supported = self._supported(as_of)
-        slots = [self._prepare(variant, as_of, request.min_series_days) for variant in request.variants]
+        groups = group_lookup(request.groups)
+        slots = [self._prepare(variant, as_of, request.min_series_days, groups) for variant in request.variants]
         prepared = [item for item in slots if "batch" in item]
         results = {}
         for item in slots:

@@ -74,9 +74,16 @@ dự báo mô tả **số bán quan sát của cửa sổ không hết hàng**, 
 - Luôn ghi nhận "huấn luyện trên dữ liệu mô phỏng" trong tài liệu kỹ thuật, model card và `metadata.dataset_kind` của kết quả (giao diện sản phẩm demo không hiển thị nhãn này theo quyết định của chủ đồ án; phải nêu khi bảo vệ) và để chủ cửa hàng duyệt đơn nhập.
 - Theo dõi sai số thực so với dự báo và so sánh với `mean_28` theo từng nhóm hàng; nếu model không tốt hơn thì tự động quay về baseline.
 
-## 8. Bản triển khai (`v2-deploy-synthetic-v3-yearly`, từ 2026-12-21)
+## 8. Bản triển khai (`v2-deploy-synthetic-v4-price`, từ 2026-12-21)
 
 Ứng dụng chạy bản `deploy` của cùng cấu hình V4 (không phải "model A" ở trên): huấn luyện với đúng những gì backend thấy.
+
+- **Giá niêm yết** (`V4-deploy-price`, `features-v2`, 80 đặc trưng): thêm 6 đặc trưng giá (`price_ratio_28`, `price_ratio_56`, `future_price_ratio`, `future_price_vs_28`, `days_since_price_change`, `last_price_change_pct`). Simulator `sim-v4` đổi giá niêm yết khoảng 1 lần/sản phẩm/năm (bước ±5–20%, 70% là tăng, cách nhau ít nhất 45 ngày), cầu theo độ co giãn riêng từng sản phẩm (trung bình 1,5) cùng hiệu ứng giá tham chiếu ngắn; khi tỷ lệ đổi giá bằng 0, thế giới `sim-v3` được tái tạo y hệt từng bit. Huấn luyện trên 8 thế giới `sim-v3` (101–108) cộng 8 thế giới `sim-v4` (501–508); validation, calibration, stress cũng gộp hai loại (`worlds.deploy_seeds`). Seed khoá mới cho test/integration `sim-v4` là 701–712 và 801–812, chưa mở.
+  - Thí nghiệm (cùng cấu hình, chỉ khác dữ liệu và đặc trưng giá), WAPE 28 ngày: thế giới `sim-v3` 28,28 → 28,19%; `sim-v4` có đổi giá gần đây 30,80 → 28,58%; có đổi giá trong cửa sổ dự báo và biết trước kế hoạch giá 31,96 → 28,63%, không biết trước 31,96 → 31,51%. Tốt hơn ở 12/12 thế giới với tầm 28 ngày.
+  - Backend gửi `regular_price` mỗi ngày lịch sử = doanh thu gộp / số lượng (bỏ trống khi không bán) và giá hiện tại cho các ngày kế hoạch. Service cũ trả 422 thì backend gửi lại không kèm giá.
+  - Huấn luyện triển khai: lợi ích 7 ngày dịch chuyển 23,9% (bản trước 23,7%), WAPE validation 7 / 14 / 28 ngày 40,9 / 32,2 / 28,2% trên 4 thế giới. Ngưỡng độ tin cậy 0,86 và 1,27 (WAPE 14 ngày HIGH / MEDIUM / LOW 26 / 37 / 66% trên validation, 26 / 36 / 66% trên stress); gate theo backtest riêng SKU vẫn tắt.
+  - Chạy khô qua API (danh nghĩa 201, 202, 601, 602; lệch giả định 221, 222, 621, 622) đạt cả 6 điều kiện: lợi ích 7 ngày dịch chuyển 27,4% danh nghĩa (201–202: 27,7% so với 27,5% ở bản trước), lệch giả định 25,7 / 31,7 / 24,9 / 37,4%; SKU thưa WAPE 70,6% (`mean_28` 73,4%); phủ P10–P90 80,2 / 80,1 / 78,7%; tỷ lệ đáp ứng +4,3 điểm. Báo cáo bản trước lưu ở `integration-dry-run-report-v3-yearly.json`.
+- Bản trước (`v2-deploy-synthetic-v3-yearly`, cùng ngày): như dưới đây nhưng không có giá niêm yết.
 
 - **Lịch sử tối đa 400 ngày** (backend gửi `FORECAST_HISTORY_DAYS` = 400, mặt hàng mới gửi đúng số ngày đã bán), tuổi sản phẩm (`days_listed`) vẫn là tuổi thật.
 - **Có nhóm cùng kỳ năm trước** (`lag364_*`) để chuẩn bị cho mùa vụ: mặt hàng chưa đủ một năm để trống nhóm này, như các chuỗi non trong lúc huấn luyện. Thí nghiệm trên validation và stress (cùng 400 ngày, chỉ khác nhóm này): WAPE 7 / 14 / 28 ngày 41,0 → 40,9%, 32,4 → 32,2%, 28,9 → 28,3%; tốt hơn ở 6/6 thế giới với tầm 28 ngày. Thế giới mô phỏng có mùa vụ đều đặn và hầu hết đủ hơn một năm lịch sử, nên đây là mức trần; cửa hàng thật dưới một năm chưa được lợi.

@@ -25,7 +25,7 @@ from abcml.serving.adjustments import FactorAdjustments, day_multipliers, event_
 from abcml.training import worlds
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v3-yearly"
+MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v4-price"
 WORLDS = {211: worlds.CALIBRATION, 221: worlds.STRESS, 222: worlds.STRESS, 223: worlds.STRESS, 224: worlds.STRESS}
 HISTORY_CAP = schema.HISTORY_DAYS  # what the backend sends and the deployed model was trained with
 FIRST_FORECAST = date(2024, 7, 7)  # half a year of forecasts before the first evaluated week

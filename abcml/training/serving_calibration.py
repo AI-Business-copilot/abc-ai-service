@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from abcml.features import schema
+from abcml.features import builder, schema
 from abcml.model.calibration import is_eventful
 from abcml.serving import app as v2_api
 from abcml.serving.schemas import RequestV2
@@ -25,17 +25,22 @@ GATE_RATIOS = (None, 1.0, 1.15, 1.3, 1.5, 2.0)
 
 def _requests(ds, origin: int, skus: np.ndarray) -> dict:
     dates = [date.fromisoformat(str(value)) for value in ds["dates"]]
+    groups = sorted({str(ds["category"][sku]) for sku in skus})
     variants = []
     for sku in skus:
         first = int(np.argmax(ds["listed"][sku]))
         start = max(first, origin - HISTORY)
         variants.append({
-            "variant_id": str(sku), "age_days": origin - first,
+            "variant_id": str(sku), "group_id": str(ds["category"][sku]), "age_days": origin - first,
+            # The list price of the past days, as the backend reads it from the sales; the plan leaves it out (the backend
+            # only knows today's price), so a change inside the window is learned once it has happened.
             "history": [{"date": dates[t].isoformat(), "units_sold": int(ds["units_sold"][sku, t]), "stockout": bool(ds["stockout"][sku, t]),
-                         "discount": float(ds["discount"][sku, t]), "store_open": bool(ds["store_open"][t])} for t in range(start, origin)],
+                         "discount": float(ds["discount"][sku, t]), "store_open": bool(ds["store_open"][t]),
+                         "regular_price": float(ds["regular_price"][sku, t])} for t in range(start, origin)],
             "plan": [{"date": dates[t].isoformat(), "discount": float(ds["discount"][sku, t]), "store_open": bool(ds["store_open"][t])}
                      for t in range(origin, origin + 28)]})
-    return {"request_id": "experiment", "as_of": dates[origin - 1].isoformat(), "variants": variants}
+    return {"request_id": "experiment", "as_of": dates[origin - 1].isoformat(), "variants": variants,
+            "groups": [{"group_id": group, "history": builder.group_totals(ds, group, origin, HISTORY)} for group in groups]}
 
 
 def collect(root: Path, engine, purpose: str, seed: int) -> list:
@@ -122,7 +127,7 @@ def confidence_table(rows: list, cuts: tuple) -> dict:
 def run(root: Path, run_dir: Path, model_dir: Path) -> dict:
     engine = v2_api.load_engine(model_dir)
     collected = {}
-    for purpose, seeds in ((worlds.VALIDATION, worlds.ROLE_SEEDS[worlds.VALIDATION]), (worlds.STRESS, worlds.ROLE_SEEDS[worlds.STRESS])):
+    for purpose, seeds in ((worlds.VALIDATION, worlds.deploy_seeds(worlds.VALIDATION)), (worlds.STRESS, worlds.deploy_seeds(worlds.STRESS))):
         rows = []
         for seed in seeds:
             rows += collect(root, engine, purpose, seed)

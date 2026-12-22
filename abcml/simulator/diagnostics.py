@@ -40,9 +40,9 @@ def _wape(forecast: np.ndarray, actual: np.ndarray) -> float | None:
 
 
 def known_factors(ds: SimDataset) -> np.ndarray:
-    """Oracle product of the factors a forecaster with the calendar and promotion plan could know."""
+    """Oracle product of the factors a forecaster with the calendar, promotion and price plan could know."""
     return ds["oracle_weekday"] * ds["oracle_season"] * ds["oracle_calendar"] * ds["oracle_promo"] \
-        * ds["store_open"][None, :]
+        * ds["oracle_price"] * ds["store_open"][None, :]
 
 
 def _shift(known_past: np.ndarray, clean_past: np.ndarray, known_future: np.ndarray) -> np.ndarray:

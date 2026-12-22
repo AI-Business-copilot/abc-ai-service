@@ -187,7 +187,8 @@ class ArtifactAndPredictorTests(unittest.TestCase):
                 for t in range(origin, origin + H)]
         if closed_step is not None:
             plan[closed_step]["store_open"] = False
-        return ft.batch_from_payload(dates[origin - 1], str(ds["category"][sku]), str(ds["sector"][sku]), history, plan)
+        group = builder.group_lookup_of(builder.group_totals(ds, str(ds["category"][sku]), origin))
+        return ft.batch_from_payload(dates[origin - 1], str(ds["category"][sku]), str(ds["sector"][sku]), history, plan, group=group)
 
     def test_payload_path_matches_the_training_path(self):
         view = builder.DatasetView(self.ds)
@@ -238,6 +239,49 @@ class ArtifactAndPredictorTests(unittest.TestCase):
                 file.write("\n")
             with self.assertRaises(ValueError):
                 artifact.load(out)
+
+
+class OlderSchemaTests(unittest.TestCase):
+    def test_a_model_of_the_previous_schema_reads_its_own_columns_by_name(self):
+        ds = generate(SimConfig(products=10, variants_per_product=2, days=500, seed=6))
+        frame = ft.build(ds, 0, stride=21, seed=1)
+        old_names = [name for name in schema.FEATURE_NAMES if name not in schema.FEATURE_GROUPS["group_season"]]
+        columns = [schema.FEATURE_NAMES.index(name) for name in old_names]
+        variant = train.VARIANTS["V4"]
+        arrays = data.training_arrays(frame)
+        booster, _ = train.fit(variant, {"num_leaves": 7, "min_data_in_leaf": 20}, arrays, arrays, rounds=10, early_stopping=10,
+                               columns=columns)
+        table = evaluate.window_table(frame, train.predict_rates(booster, variant, frame.X, frame.baseline, columns))
+        usable = {w: table[w]["usable"] for w in WINDOWS}
+        calibration = Calibration.fit({w: table[w]["model"][usable[w]] for w in WINDOWS}, {w: table[w]["actual"][usable[w]] for w in WINDOWS},
+                                      {w: table[w]["eventful"][usable[w]] for w in WINDOWS})
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "model"
+            artifact.save(out, booster, calibration, variant="old", offset=True, params={}, columns=columns)
+            metadata = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+            older = metadata | {"schema_version": "features-v2", "schema_hash": "0" * 64, "feature_names": old_names, "feature_subset": None}
+            (out / "metadata.json").write_text(json.dumps(older), encoding="utf-8")
+            loaded = artifact.load(out)
+            np.testing.assert_array_equal(loaded.rates(frame.X[:300], frame.baseline[:300]),
+                                          train.predict_rates(booster, variant, frame.X[:300], frame.baseline[:300], columns))
+            (out / "metadata.json").write_text(json.dumps(older | {"schema_version": "features-v1"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                artifact.load(out)
+
+
+class SeasonHoldoutWorldTests(unittest.TestCase):
+    def test_the_season_holdout_worlds_are_locked_and_have_other_seasons(self):
+        for seed in worlds.ROLE_SEEDS_SEASON[worlds.SEASON_HOLDOUT]:
+            self.assertEqual(worlds.role_of(seed), worlds.SEASON_HOLDOUT)
+            with self.assertRaises(worlds.WorldRoleError):
+                worlds.require_role(seed, worlds.SEASON_HOLDOUT)
+            config = worlds.world_config(seed)
+            self.assertEqual(config.price_change_rate, worlds.PRICE_CHANGE_RATE)
+            self.assertTrue(config.season_shape != "cosine" or config.season_year_jitter > 0)
+        with worlds.season_holdout_access():
+            worlds.require_role(901, worlds.SEASON_HOLDOUT)
+        with self.assertRaises(worlds.WorldRoleError):
+            worlds.require_role(901, worlds.SEASON_HOLDOUT)
 
 
 if __name__ == "__main__":

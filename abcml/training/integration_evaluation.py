@@ -163,10 +163,11 @@ def _evaluate(root: Path, model_dir: Path, plan: list, nominal_count: int, out: 
 
 
 def dry_run(root: Path, model_dir: Path, out: Path) -> dict:
-    """The same pipeline on development worlds (validation as nominal, two stress worlds as mis-specified)."""
-    plan = [(seed, worlds.VALIDATION) for seed in worlds.ROLE_SEEDS[worlds.VALIDATION]]
-    plan += [(seed, worlds.STRESS) for seed in worlds.ROLE_SEEDS[worlds.STRESS][:2]]
-    return _evaluate(root, model_dir, plan, len(worlds.ROLE_SEEDS[worlds.VALIDATION]), out, "integration-dry-run")
+    """The same pipeline on development worlds (validation as nominal, the weaker and stronger stress worlds as mis-specified),
+    sim-v3 and sim-v4 alike."""
+    plan = [(seed, worlds.VALIDATION) for seed in worlds.deploy_seeds(worlds.VALIDATION)]
+    plan += [(seed, worlds.STRESS) for seed in worlds.ROLE_SEEDS[worlds.STRESS][:2] + worlds.ROLE_SEEDS_V4[worlds.STRESS][:2]]
+    return _evaluate(root, model_dir, plan, len(worlds.deploy_seeds(worlds.VALIDATION)), out, "integration-dry-run")
 
 
 def run(root: Path, model_dir: Path, out: Path) -> dict:

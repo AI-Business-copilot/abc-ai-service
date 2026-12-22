@@ -863,3 +863,42 @@ và driver `promotion` (+26,7% cho 14 ngày) và `closure` (−9,1%) từ chính
 - Thí nghiệm (validation + stress, 400 ngày, chỉ khác nhóm `yearly`): WAPE 28 ngày 28,9 → 28,3%, 7 ngày 41,0 → 40,9%.
 - Bản mới `v2-deploy-synthetic-v3-yearly` (`V4-deploy-yearly`, `history_cap` 400); `serving-calibrate` và `integration-dry-run` chạy với lịch sử 400 ngày; ngưỡng độ tin cậy 0,84 / 1,24.
 - Chạy khô đạt cả 6 điều kiện, lợi ích 7 ngày dịch chuyển 26,8 → 27,5%; chi tiết ở mục 8 của model card. Backend gửi tối đa 400 ngày (`FORECAST_HISTORY_DAYS`).
+
+### Bổ sung 2026-12-21: giá niêm yết
+
+- Lý do: cửa hàng thật đổi giá gốc; trước đây mô hình không thấy giá nên dự báo lệch sau mỗi lần đổi.
+- Simulator `sim-v4` (`price_change_rate`, luồng ngẫu nhiên riêng `price`), đặc trưng `features-v2` (nhóm `price_hist`, `price_future`), trường `regular_price` ở API.
+- Bản mới `v2-deploy-synthetic-v4-price` (`V4-deploy-price`) huấn luyện trên thế giới `sim-v3` và `sim-v4` gộp; ngưỡng độ tin cậy 0,86 / 1,27; chạy khô đạt cả 6 điều kiện. Chi tiết ở mục 8 của model card.
+- Backend gửi giá niêm yết lịch sử (doanh thu gộp / số lượng) và giá hiện tại cho kế hoạch; service cũ trả 422 thì gửi lại không kèm giá.
+- Thử bỏ ngày có sự kiện khỏi `promo_uplift_112`: kém hơn một chút (WAPE 28 ngày 28,31 → 28,36%) nên không giữ.
+- Giải thích: yếu tố `price` (dự báo so với chính nó khi coi như giá chưa từng đổi, 14 ngày đầu) kèm lần đổi giá gần nhất (`change_date`, `from_price`, `to_price`).
+- Mô phỏng: `price-response` nhận `list_prices` thay cho `discounts` (giá giữ từ ngày mai; quá ±20% so với giá hiện tại thì tính ở ±20%, `clipped`); giá cao hơn không bao giờ bán nhiều hơn. Backend `GET /profit-simulation/list-price-response`, giao diện có bảng "Đổi giá bán thì bán được bao nhiêu?" trong trang mô phỏng lợi nhuận.
+
+### Bổ sung 2026-12-22: mùa vụ theo nhóm hàng (tiêu chí đăng ký trước)
+
+- Lý do: công cụ `tools/season_evaluation.py` cho thấy dự báo trễ mùa. Đầu mùa thì thiếu, cuối mùa thì thừa, và hệ số mức bán của backend chỉ bật ở 2–6% số tuần nên gần như không bù được. Đặc trưng `lag364_ratio` tính theo từng mặt hàng nên quá nhiễu.
+- Hướng làm: không thêm hệ số mùa vụ dạng nhân. Thêm đặc trưng cấp nhóm hàng cho LightGBM: tỉ lệ cùng kỳ năm trước của cả nhóm, tính trên mức bán mỗi mặt hàng-ngày hợp lệ, kèm số mặt hàng và số ngày góp dữ liệu. Backend gửi số liệu ngày của từng nhóm trên toàn cửa hàng. Giữ 400 ngày lịch sử.
+- Mốc (`V4-deploy-price`, 8 thế giới phát triển, lịch sử 400 ngày, kỳ 7 ngày, `artifacts/evaluation/season/baseline-v4-price.json`). Độ lệch của mô hình theo giai đoạn: vào mùa mạnh −9,5%, vào mùa −0,9%, ổn định +4,2%, hết mùa +14,1%, hết mùa mạnh +24,5%. WAPE gộp 41,0%, ổn định 40,3%, mặt hàng mới 38,9%. Cửa hàng có 300 ngày lịch sử: WAPE gộp 41,4%, hết mùa mạnh +33,9%.
+- Lưu ý khi đọc: chỉ chấm cửa sổ không hết hàng ngày nào. Cửa sổ dài thường rơi vào lúc bán chậm, nên mọi phương pháp đều trông như dự báo thừa (kỳ 28 ngày ổn định: TB 28 ngày +17,6%, mô hình +10,4%). Vì vậy chỉ so các bản với nhau trên cùng các dòng, và tiêu chí dùng kỳ 7 ngày.
+- Tiêu chí đạt của bản mới (mô hình chưa nhân hệ số mức bán, kỳ 7 ngày, 8 thế giới phát triển, lịch sử 400 ngày):
+  1. Hết mùa mạnh: độ lệch ≤ +12%. Hết mùa: ≤ +7%. Vào mùa mạnh: ≥ −5%. (Giảm khoảng một nửa so với mốc.)
+  2. WAPE tuần ổn định ≤ 40,6%. WAPE gộp không tăng.
+  3. Mặt hàng mới: WAPE gộp ≤ 39,2%. Cửa hàng 300 ngày lịch sử: WAPE gộp ≤ 41,7% và độ lệch hết mùa mạnh không tệ hơn +33,9%.
+  4. `integration-dry-run` vẫn đạt cả 6 điều kiện.
+  5. Thế giới nghiệm thu mùa vụ 901–904 (kiểu mùa khác bộ giả lập hiện tại, tạo sau khi chọn xong bản, mở một lần): độ lệch hết mùa và hết mùa mạnh giảm ít nhất một nửa so với `V4-deploy-price` trên cùng các thế giới đó.
+- Chọn biến thể (giữ hay bỏ ngày lễ, có hay không `group_recent_ratio`) chỉ trên thế giới phát triển. Không đạt thì giữ `V4-deploy-price` và ghi kết quả lại đây.
+
+### Kết quả 2026-12-22: không đạt, giữ `V4-deploy-price`
+
+- Thử 4 biến thể trên thế giới phát triển (`artifacts/training/main/experiment-season-features-*.json`). Chọn `group_recent`: tỉ lệ cùng kỳ của nhóm, kèm tỉ lệ 7 ngày gần đây so với 28 ngày trước của nhóm. Biến thể bỏ ngày lễ yếu hơn.
+- Bản huấn luyện chính thức `artifacts/models/v2-deploy-synthetic-v5-season` (`V4-deploy-season`). Kết quả lưu ở `artifacts/evaluation/season/v5-season-h400.json` và `v5-season-h300.json`. Độ lệch kỳ 7 ngày so với mốc: vào mùa mạnh từ −9,5% còn −6,0%, hết mùa từ +14,1% còn +11,3%, hết mùa mạnh từ +24,5% còn +16,2%. WAPE gộp từ 41,03% còn 40,96%, ổn định 40,4%, mặt hàng mới 39,22%. Cửa hàng 300 ngày lịch sử: WAPE gộp 41,25%, hết mùa mạnh +29,3%. Ở kỳ 14 và 28 ngày cải thiện rõ hơn: hết mùa mạnh từ +28,4% còn +19,8% và từ +29,9% còn +20,7%.
+- Đối chiếu: tiêu chí 1 không đạt (chỉ giảm khoảng một phần ba). Tiêu chí 2 đạt. Tiêu chí 3 không đạt vì mặt hàng mới vượt ngưỡng 0,02 điểm; phần 300 ngày đạt. Dry run dừng giữa chừng sau khi đã có quyết định.
+- Quyết định của chủ dự án: giữ `V4-deploy-price`. Không mở thế giới 901–904; bộ này vẫn khoá cho lần thử sau. Backend chưa gửi dữ liệu nhóm.
+- Phần giữ lại trong code: schema `features-v3` với 5 đặc trưng nhóm. Mô hình `features-v2` vẫn đọc được bằng cách ánh xạ cột theo tên; dự báo của `V4-deploy-price` khớp bản cũ. Còn giữ công cụ `tools/season_evaluation.py`, các kiểu mùa mới trong bộ giả lập và thế giới khoá 901–904. Bản chính thức bỏ cả 5 đặc trưng nhóm (`DROPPED_GROUPS = ("group_season",)`) và mang lại tên `V4-deploy-price`, nên huấn luyện lại sẽ ra cùng tập 78 cột như bản đang chạy. Thí nghiệm `season-features` vẫn chạy lại được.
+
+### Bổ sung 2026-12-22: hệ số mức bán theo phiên bản mô hình, hoàn thiện giao diện (backend, frontend)
+
+- Hệ số mức bán chỉ tính các tuần có dự báo từ đúng phiên bản mô hình của dự báo mới nhất (`levelWindows` lọc theo `modelVersion` lưu trong `ai_forecast_history.result`). Lý do: ngày 21/12 hai backend cùng ghi vào một cơ sở dữ liệu với hai phiên bản khác nhau; trộn lẫn sẽ làm hệ số sửa sai. Khi mô hình mới chưa đủ 2 tuần, kết quả ghi `modelSince` (ngày mô hình mới bắt đầu dự báo) và giao diện nói rõ đang chờ. Các hệ số hình dạng vẫn dùng toàn bộ lịch sử.
+- Nhãn độ tin cậy: các tuần kiểm tra lại lệch ≥ 50% thì luôn "Còn hạn chế" kèm mức lệch, cả ở thẻ cảnh báo lẫn tab dự báo.
+- Câu so sánh với ngày thường nêu tổng 28 ngày của mức bán ngày còn hàng, không khuyến mãi, và số ngày hết hàng khi số đã bán thấp hơn mức đó (`details.stockoutDays28`).
+- Trang mô phỏng: lợi nhuận trong bảng tính trên số nguyên cái như kịch bản; nhãn "Tăng giá / Hạ giá" để khỏi lẫn với giảm giá khuyến mãi.

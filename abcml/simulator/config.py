@@ -103,9 +103,25 @@ CAMPAIGN_PARTICIPATION = 0.9
 CATEGORY_PROMO_PARTICIPATION = 0.85
 MAX_DISCOUNT = 0.5
 
+# List price changes (sim-v4). Off in SimConfig by default, which keeps a seed's sim-v3 world unchanged.
+PRICE_MEDIAN = 250_000.0  # VND, first list price of a typical product
+PRICE_SPREAD = 0.6  # sd of log price across products
+PRICE_STEPS = (0.05, 0.10, 0.15, 0.20)  # size of one change
+PRICE_UP_SHARE = 0.7  # most changes are increases (costs rise)
+PRICE_MIN_GAP = 45  # days between two changes of one product, and before the first
+PRICE_RELATIVE_MIN, PRICE_RELATIVE_MAX = 0.6, 1.8  # bounds of the price relative to the first one
+PRICE_ELASTICITY = 1.5  # demand ~ price ** -elasticity once settled
+PRICE_ELASTICITY_SPREAD = 0.3  # sd of log elasticity across products
+REFERENCE_STRENGTH = 0.5  # extra short-term reaction, as a share of the settled one
+REFERENCE_DAYS = 10.0  # e-folding time of that extra reaction
+
 assert all(name in vn_calendar.EVENT_IDS for name in EVENTS)
 assert all(spec.group in EVENT_GROUPS for spec in EVENTS.values())
 assert all(campaign.event in vn_calendar.EVENT_IDS for campaign in CAMPAIGNS)
+
+
+# Shapes of the yearly season (the season holdout worlds, 2026-12-22). "cosine" is the shape every other world has.
+SEASON_SHAPES = ("cosine", "abrupt", "plateau")
 
 
 @dataclass(frozen=True)
@@ -119,14 +135,24 @@ class SimConfig:
     effect_scale: float = 1.0  # scales log-effects of events, holidays, salary and promotions
     promo_intensity: float = 1.0
     tet_closure_days: int | None = None  # None: 3-5 days chosen from the seed
+    price_change_rate: float = 0.0  # list price changes per product per year (sim-v4); 0 = never
+    # The yearly season; the defaults keep a seed's world as it was. "abrupt" switches between low and high season within a few
+    # weeks, "plateau" holds a flat high and low season with ramps between them. `season_year_jitter` moves each year's season
+    # earlier or later by a random number of days (its sd), so last year is a less exact guide.
+    season_shape: str = "cosine"
+    season_amp_scale: float = 1.0
+    season_peak_shift: int = 0
+    season_year_jitter: float = 0.0
 
     def __post_init__(self):
         if self.products < 1 or self.variants_per_product < 1:
             raise ValueError("products and variants_per_product must be positive")
         if self.days < 90:
             raise ValueError("days must be at least 90")
-        if self.world_jitter < 0 or self.effect_scale < 0 or self.promo_intensity < 0:
-            raise ValueError("world_jitter, effect_scale and promo_intensity must not be negative")
+        if self.world_jitter < 0 or self.effect_scale < 0 or self.promo_intensity < 0 or self.price_change_rate < 0:
+            raise ValueError("world_jitter, effect_scale, promo_intensity and price_change_rate must not be negative")
+        if self.season_shape not in SEASON_SHAPES or self.season_amp_scale < 0 or self.season_year_jitter < 0:
+            raise ValueError(f"season_shape must be one of {SEASON_SHAPES}; season_amp_scale and season_year_jitter not negative")
         if self.tet_closure_days is not None and not 0 <= self.tet_closure_days <= 7:
             raise ValueError("tet_closure_days must be between 0 and 7")
         if self.start < vn_calendar.SUPPORTED_FIRST or self.end > vn_calendar.SUPPORTED_LAST:

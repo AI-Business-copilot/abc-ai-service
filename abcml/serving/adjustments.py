@@ -1,7 +1,7 @@
 """The shop's own corrections beyond the level, measured by the backend from past forecasts of this shop.
 
-The backend compares what sold with what the model forecast, per weekday, on promotion days and around each group of
-calendar events, and sends a multiplier only once it has enough evidence and it made the newest weeks closer. They are
+The backend compares what sold with what the model forecast, per weekday, per phase of the month, on promotion days and
+around each group of calendar events, and sends a multiplier only once it has enough evidence and it made the newest weeks closer. They are
 applied here, to the model's daily forecast, so totals, quantiles, confidence and the price response all move together.
 """
 
@@ -28,14 +28,22 @@ class PhaseFactors(BaseModel):
 class FactorAdjustments(BaseModel):
     model_config = ConfigDict(extra="forbid")
     weekday: list[float] | None = Field(default=None, min_length=7, max_length=7)  # Monday first
+    month_cycle: list[float] | None = Field(default=None, min_length=3, max_length=3)  # days 1-10, 11-20, 21 to the end
     promotion: float | None = Field(default=None, ge=FACTOR_MIN, le=FACTOR_MAX)
     events: dict[EventGroup, PhaseFactors] | None = None
     # Promotion days inside an event phase, a context of the shop's own: multiplied on top of the promotion and event factors.
     overlaps: dict[EventGroup, PhaseFactors] | None = None
 
     def model_post_init(self, _context) -> None:
-        if self.weekday is not None and any(not FACTOR_MIN <= value <= FACTOR_MAX for value in self.weekday):
-            raise ValueError(f"weekday factors must be in [{FACTOR_MIN}, {FACTOR_MAX}]")
+        for name in ("weekday", "month_cycle"):
+            values = getattr(self, name)
+            if values is not None and any(not FACTOR_MIN <= value <= FACTOR_MAX for value in values):
+                raise ValueError(f"{name} factors must be in [{FACTOR_MIN}, {FACTOR_MAX}]")
+
+
+def month_phase(day: date) -> int:
+    """Days 1-10, 11-20 and 21 to the end of the month: 0, 1, 2."""
+    return 0 if day.day <= 10 else 1 if day.day <= 20 else 2
 
 
 def event_phases(day: date) -> set:
@@ -70,6 +78,8 @@ def day_multipliers(origin: date, discounts: np.ndarray, adjustments: FactorAdju
         factor = 1.0
         if adjustments.weekday is not None:
             factor *= adjustments.weekday[day.weekday()]
+        if adjustments.month_cycle is not None:
+            factor *= adjustments.month_cycle[month_phase(day)]
         promoted = discounts[step] >= MIN_PROMOTION_DISCOUNT
         if adjustments.promotion is not None and promoted:
             factor *= adjustments.promotion

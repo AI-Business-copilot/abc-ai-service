@@ -29,7 +29,7 @@ from abcml.serving.adjustments import event_phases
 from abcml.training import worlds
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v3-yearly"
+MODEL = ROOT / "artifacts" / "models" / "v2-deploy-synthetic-v4-price"
 TUNE = {211: worlds.CALIBRATION, 212: worlds.CALIBRATION}
 REPORT = {221: worlds.STRESS, 222: worlds.STRESS, 223: worlds.STRESS, 224: worlds.STRESS}
 HISTORY_CAP = schema.HISTORY_DAYS  # what the backend sends and the deployed model was trained with

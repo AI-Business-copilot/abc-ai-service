@@ -50,7 +50,10 @@ def load(directory: Path) -> Predictor:
     metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
     if metadata["artifact_version"] != ARTIFACT_VERSION:
         raise ValueError("unsupported artifact version")
-    if metadata["schema_hash"] != schema.schema_hash() or metadata["feature_names"] != list(schema.FEATURE_NAMES):
+    current = metadata["schema_hash"] == schema.schema_hash() and metadata["feature_names"] == list(schema.FEATURE_NAMES)
+    older = metadata.get("schema_version") in schema.READABLE_VERSIONS and set(metadata["feature_names"]) <= set(schema.FEATURE_NAMES) \
+        and [name for name in schema.FEATURE_NAMES if name in set(metadata["feature_names"])] == metadata["feature_names"]
+    if not current and not older:
         raise ValueError("model feature schema does not match this code version")
     for name in FILES:
         if _digest(directory / name) != metadata["checksums"][name]:
@@ -58,6 +61,8 @@ def load(directory: Path) -> Predictor:
     booster = lgb.Booster(model_file=str(directory / "model.txt"))
     calibration = Calibration.from_json(json.loads((directory / "calibration.json").read_text(encoding="utf-8")))
     subset = metadata.get("feature_subset")
+    if subset is None and not current:
+        subset = metadata["feature_names"]  # a model of an older schema reads only the columns it had
     columns = None
     if subset is not None:
         unknown = set(subset) - set(schema.FEATURE_NAMES)

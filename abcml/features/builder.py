@@ -23,10 +23,12 @@ class DatasetView:
     """Everything a batch may read from a dataset. Only history and the planned window are exposed.
 
     `history_cap` limits how many days before an origin are visible, as in a backend that only keeps a short
-    window of sales; `days_listed` still reports the true age of the series.
+    window of sales; `days_listed` still reports the true age of the series. The list price is known on listed days;
+    with `price_plan` the list price of the forecast days is known too (a change the shop scheduled), otherwise the
+    forecast only learns of a change once it has happened.
     """
 
-    def __init__(self, ds: SimDataset, history_cap: int | None = None):
+    def __init__(self, ds: SimDataset, history_cap: int | None = None, price_plan: bool = True):
         if history_cap is not None and not schema.MIN_HISTORY <= history_cap <= schema.HISTORY_DAYS:
             raise ValueError("history_cap must be between MIN_HISTORY and HISTORY_DAYS")
         self.history_cap = history_cap or schema.HISTORY_DAYS
@@ -36,9 +38,22 @@ class DatasetView:
         self.stockout = ds["stockout"].astype(np.int8)
         self.listed = ds["listed"]
         self.discount = ds["discount"]
+        self.price = np.where(ds["listed"], ds["regular_price"], np.nan).astype(np.float32)
+        self.price_plan = price_plan
         self.store_open = ds["store_open"]
         self.listed_days = np.cumsum(self.listed, axis=1)  # listed days up to and including each day
         ids = [category_ids(name, sector) for name, sector in zip(ds["category"], ds["sector"])]
+        # Each product group's daily totals over the whole shop, as the backend sends them: clean days only (listed, open,
+        # in stock, no discount), units and product-days.
+        _, self.group_of = np.unique(ds["category"], return_inverse=True)
+        clean = ds["listed"] & ds["store_open"][None, :] & (self.stockout == 0) & (ds["discount"] == 0)
+        groups = int(self.group_of.max()) + 1 if len(self.group_of) else 0
+        self.group_units = np.zeros((groups, self.units.shape[1]), dtype=np.float32)
+        self.group_products = np.zeros((groups, self.units.shape[1]), dtype=np.float32)
+        for group in range(groups):
+            members = self.group_of == group
+            self.group_units[group] = (self.units[members] * clean[members]).sum(axis=0)
+            self.group_products[group] = clean[members].sum(axis=0)
         self.category_id = np.array([pair[0] for pair in ids])
         self.sector_id = np.array([pair[1] for pair in ids])
 
@@ -74,7 +89,32 @@ class DatasetView:
             discount=self._history(self.discount, sku, origin, 0.0),
             future_discount=self.discount[sku, origin:origin + horizon],
             future_open=np.repeat(self.store_open[None, origin:origin + horizon], len(sku), axis=0),
+            regular_price=self._history(self.price, sku, origin, np.nan),
+            future_regular_price=(self.ds["regular_price"][sku, origin:origin + horizon].astype(np.float32) if self.price_plan
+                                  else np.full((len(sku), horizon), np.nan, dtype=np.float32)),
+            group_units=self._history(self.group_units, self.group_of[sku], origin, 0.0),
+            group_products=self._history(self.group_products, self.group_of[sku], origin, 0.0),
         )
+
+
+def group_totals(ds: SimDataset, group: str, origin: int, history: int = schema.HISTORY_DAYS) -> list:
+    """The daily totals of one product group a backend would send for a forecast at `origin`, read straight from the
+    world (every product of the group, not only the forecast ones): units on clean days and how many products they
+    counted, for the last `history` days (at most the model's window)."""
+    start = max(0, origin - min(history, schema.HISTORY_DAYS))
+    members = np.flatnonzero(ds["category"] == group)
+    days = slice(start, origin)
+    clean = (ds["listed"][members, days] & ds["store_open"][None, days] & ~ds["stockout"][members, days].astype(bool)
+             & (ds["discount"][members, days] == 0))
+    units = (ds["units_sold"][members, days] * clean).sum(axis=0)
+    products = clean.sum(axis=0)
+    dates = ds["dates"][days]
+    return [{"date": str(day), "units": float(sold), "products": int(count)} for day, sold, count in zip(dates, units, products)]
+
+
+def group_lookup_of(rows: list) -> dict:
+    """{date: (units, products)} of `group_totals` rows, as the service reads them."""
+    return {date.fromisoformat(row["date"]): (row["units"], row["products"]) for row in rows}
 
 
 @dataclass
@@ -109,7 +149,7 @@ def _origins(rng: np.random.Generator, skus: int, first: int, last: int, stride:
 
 def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
           first_origin_date: date | None = None, last_origin_date: date | None = None,
-          regular: bool = False, history_cap: int | None = None) -> FeatureFrame:
+          regular: bool = False, history_cap: int | None = None, price_plan: bool = True) -> FeatureFrame:
     """Rows for origins at least MIN_HISTORY listed days after a series started.
 
     Origins of each series are `stride` days apart plus a random jitter in [0, stride), or with a fixed phase
@@ -117,7 +157,7 @@ def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
     """
     if stride < 1:
         raise ValueError("stride must be positive")
-    view = DatasetView(ds, history_cap)
+    view = DatasetView(ds, history_cap, price_plan)
     skus, days = ds.shape
     horizon = schema.HORIZON
     last = days - horizon
@@ -172,7 +212,7 @@ def build(ds: SimDataset, world_id: int = 0, *, stride: int = 14, seed: int = 0,
     joined = {name: np.concatenate(parts) for name, parts in chunks.items()}
     eval_only = {name: joined.pop(name) for name in ("oracle_rate", "oracle_latent_demand", *EVAL_SHIFTS)}
     config = {"world_id": world_id, "stride": stride, "seed": seed, "dataset_seed": ds.config.get("seed"),
-              "history_cap": history_cap}
+              "history_cap": history_cap, "price_plan": price_plan}
     return FeatureFrame(schema.FEATURE_NAMES, joined.pop("X"), joined.pop("y"), joined.pop("valid"),
                         joined.pop("baseline"), joined, eval_only, config)
 

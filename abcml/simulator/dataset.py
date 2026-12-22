@@ -7,13 +7,16 @@ from pathlib import Path
 
 import numpy as np
 
-DATASET_VERSION = "sim-v3"
+DATASET_VERSION = "sim-v4"  # v4 adds the list price of every day and its demand effect
+SUPPORTED_VERSIONS = ("sim-v3", "sim-v4")
 SERIES = (
     "units_sold", "units_returned", "received_qty", "stock_end", "stockout", "listed",
-    "discount", "promo_kind",
+    "discount", "promo_kind", "regular_price",
     "oracle_latent_demand", "oracle_lost_demand", "oracle_rate",
-    "oracle_weekday", "oracle_season", "oracle_calendar", "oracle_promo", "oracle_life",
+    "oracle_weekday", "oracle_season", "oracle_calendar", "oracle_promo", "oracle_price", "oracle_life",
 )
+# A sim-v3 world never changed a list price: one constant price and no price effect.
+V3_FILL = {"regular_price": 1.0, "oracle_price": 1.0}
 SKU_FIELDS = ("variant_id", "product_id", "category", "sector", "launch_index")
 DAY_FIELDS = ("dates", "store_open")
 
@@ -70,9 +73,13 @@ def load(directory: Path) -> SimDataset:
     path = directory / "dataset.npz"
     if _digest(path) != manifest["sha256"]:
         raise ValueError("dataset checksum mismatch")
-    if manifest["dataset_version"] != DATASET_VERSION:
+    if manifest["dataset_version"] not in SUPPORTED_VERSIONS:
         raise ValueError(f"unsupported dataset version {manifest['dataset_version']}")
     with np.load(path, allow_pickle=False) as data:
-        dataset = SimDataset(manifest["config"], {name: data[name] for name in data.files})
+        arrays = {name: data[name] for name in data.files}
+    shape = arrays["units_sold"].shape
+    for name, value in V3_FILL.items():
+        arrays.setdefault(name, np.full(shape, value, dtype=np.float32))
+    dataset = SimDataset(manifest["config"], arrays)
     dataset.validate()
     return dataset

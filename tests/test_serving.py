@@ -13,7 +13,7 @@ from abcml import model as runtime
 from abcml.features import builder, schema, series
 from abcml.model.calibration import WINDOWS, Calibration
 from abcml.serving import app as v2_api
-from abcml.serving.engine import Engine, EngineConfig, events_in_window
+from abcml.serving.engine import Engine, EngineConfig, events_in_window, group_lookup, last_price_change
 from abcml.serving.schemas import PriceResponseRequest, RequestV2
 from abcml.simulator import SimConfig, generate
 from abcml.training import data, evaluate, train
@@ -44,15 +44,22 @@ def payload(ds, sku, origin, *, category=None, age_days=None, mutate=None, histo
                 "store_open": bool(ds["store_open"][t])} for t in range(start, origin)]
     plan = [{"date": dates[t].isoformat(), "discount": float(ds["discount"][sku, t]), "store_open": bool(ds["store_open"][t])}
             for t in range(origin, origin + H)]
-    item = {"variant_id": f"v{sku}", "category": category, "age_days": age_days, "history": history, "plan": plan}
+    item = {"variant_id": f"v{sku}", "category": category, "group_id": str(ds["category"][sku]), "age_days": age_days,
+            "history": history, "plan": plan}
     if mutate:
         mutate(item)
     return item
 
 
+def groups_of(ds, origin, history=schema.HISTORY_DAYS):
+    """Every group's totals of the shop, as the backend sends them with any request (over the days it keeps)."""
+    return [{"group_id": group, "history": builder.group_totals(ds, group, origin, history)}
+            for group in sorted(set(ds["category"].tolist()))]
+
+
 def request_of(ds, items, as_of_index, **extra):
     as_of = date.fromisoformat(str(ds["dates"][as_of_index - 1])).isoformat()
-    return RequestV2.model_validate({"request_id": "r1", "as_of": as_of, "variants": items, **extra})
+    return RequestV2.model_validate({"request_id": "r1", "as_of": as_of, "variants": items, "groups": groups_of(ds, as_of_index), **extra})
 
 
 def unknown_category(batch):
@@ -89,6 +96,33 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(result["totals"]["d7"] <= result["totals"]["d14"] <= result["totals"]["d28"])
             self.assertIn(result["confidence"], ("HIGH", "MEDIUM", "LOW"))
 
+    def test_group_totals_reach_the_features_and_match_training(self):
+        request = request_of(self.ds, [payload(self.ds, sku, self.origin) for sku in self.skus], self.origin)
+        lookup = group_lookup(request.groups)
+        ratio = schema.FEATURE_NAMES.index("group_lag364_ratio")
+        for sku, variant in zip(self.skus, request.variants):
+            batch = self.engine._prepare(variant, request.as_of, 28, lookup)["batch"]
+            expected = self.view.batch(np.array([sku]), self.origin)
+            np.testing.assert_allclose(batch.group_units, expected.group_units)
+            features, _ = ft.compute_features(batch)
+            self.assertTrue(np.isfinite(features[0, :, ratio]).any())
+        bare = RequestV2.model_validate({**request.model_dump(mode="json"), "groups": []})
+        batch = self.engine._prepare(bare.variants[0], bare.as_of, 28, group_lookup(bare.groups))["batch"]
+        self.assertTrue(np.isnan(ft.compute_features(batch)[0][0, :, ratio]).all())
+        self.assertEqual(len(self.engine.run(bare)["results"]), len(self.skus))
+
+    def test_group_totals_are_validated(self):
+        request = request_of(self.ds, [payload(self.ds, self.skus[0], self.origin)], self.origin)
+        body = request.model_dump(mode="json")
+        group = body["groups"][0]
+        for change in (
+            {"groups": [group, group]},
+            {"groups": [{**group, "history": [{"date": "2026-01-01", "units": 3.0, "products": 0}]}]},
+            {"groups": [{**group, "history": [group["history"][0], group["history"][0]]}]},
+        ):
+            with self.assertRaises(ValueError):
+                RequestV2.model_validate({**body, **change})
+
     def test_a_known_product_group_brings_its_sector_like_in_training(self):
         """Told only the group, the service must see the same group and sector ids as the training data had."""
         items = [payload(self.ds, sku, self.origin, category=str(self.ds["category"][sku])) for sku in self.skus]
@@ -105,7 +139,8 @@ class EngineTests(unittest.TestCase):
         sku = self.skus[0]
         full = self.run_engine([payload(self.ds, sku, self.origin)])["results"][0]
         age = self.origin - int(np.argmax(self.ds["listed"][sku]))
-        capped = self.run_engine([payload(self.ds, sku, self.origin, history_days=60, age_days=age)])["results"][0]
+        capped = self.run_engine([payload(self.ds, sku, self.origin, history_days=60, age_days=age)],
+                                 groups=groups_of(self.ds, self.origin, 60))["results"][0]
         reference = self.engine.predictor.forecast(
             unknown_category(builder.DatasetView(self.ds, 60).batch(np.array([sku]), self.origin)))[0]
         np.testing.assert_allclose(capped["daily"], reference["daily"], rtol=1e-9)
@@ -218,6 +253,39 @@ class EngineTests(unittest.TestCase):
         for change in ({"days": 10}, {"discounts": []}, {"discounts": [0.1, 0.1]}, {"discounts": [1.0]}, {"discounts": [-0.1]}):
             with self.assertRaises(Exception):
                 PriceResponseRequest.model_validate({**base, **change})
+
+    def test_list_prices_are_accepted_and_an_unchanged_one_changes_nothing(self):
+        def priced(item):
+            for day in item["history"] + item["plan"]:
+                day["regular_price"] = 199_000.0
+        plain = self.run_engine([payload(self.ds, sku, self.origin) for sku in self.skus[:3]])
+        with_price = self.run_engine([payload(self.ds, sku, self.origin, mutate=priced) for sku in self.skus[:3]])
+        for a, b in zip(plain["results"], with_price["results"]):
+            np.testing.assert_allclose(a["daily"], b["daily"], rtol=1e-9)
+        for bad in (0, -5, 2e9):
+            def broken(item, bad=bad):
+                item["plan"][0]["regular_price"] = bad
+            with self.assertRaises(Exception):
+                request_of(self.ds, [payload(self.ds, self.skus[0], self.origin, mutate=broken)], self.origin)
+
+    def test_list_price_response_validation_and_unknown_price(self):
+        base = {"request_id": "p", "as_of": "2026-03-01", "days": 7, "variant": {"variant_id": "v", "history": [], "plan": []}}
+        for change in ({}, {"discounts": [0.1], "list_prices": [100.0]}, {"list_prices": [0.0]}, {"list_prices": [5.0, 5.0]},
+                       {"list_prices": [2e9]}):
+            with self.assertRaises(Exception):
+                PriceResponseRequest.model_validate({**base, **change})
+        item = payload(self.ds, self.skus[0], self.origin)
+        as_of = date.fromisoformat(str(self.ds["dates"][self.origin - 1])).isoformat()
+        out = self.engine.price_response(PriceResponseRequest.model_validate(
+            {"request_id": "p", "as_of": as_of, "days": 14, "list_prices": [100.0], "variant": item}))
+        self.assertEqual((out["status"], out["reason"]), ("UNAVAILABLE", "PRICE_UNKNOWN"))
+
+    def test_an_unchanged_list_price_gives_no_price_driver(self):
+        def priced(item):
+            for day in item["history"] + item["plan"]:
+                day["regular_price"] = 199_000.0
+        results = self.run_engine([payload(self.ds, sku, self.origin, mutate=priced) for sku in self.skus])["results"]
+        self.assertFalse(any(driver["key"] == "price" for result in results for driver in result["drivers"]))
 
     def test_backtest_gate_switches_to_the_baseline(self):
         items = [payload(self.ds, sku, self.origin) for sku in self.skus]
@@ -464,6 +532,18 @@ class EngineTests(unittest.TestCase):
             FactorAdjustments.model_validate({"overlaps": {"gift": {"buildup": 2.5}}})
         with self.assertRaises(ValueError):
             FactorAdjustments.model_validate({"weekday": [1, 1, 1, 1, 1, 1, 3]})
+        # The month's phases (days 1-10, 11-20, 21 to the end) go on top of the weekday, every day.
+        monthly = FactorAdjustments.model_validate({"weekday": [1, 1, 1, 1, 1, 1.2, 1], "month_cycle": [1.1, 1.0, 0.9]})
+        values = day_multipliers(date(2026, 10, 1), np.zeros(H), monthly)
+        self.assertAlmostEqual(values[0], 1.1)  # Thursday 1/10
+        self.assertAlmostEqual(values[2], 1.2 * 1.1)  # Saturday 3/10
+        self.assertAlmostEqual(values[10], 1.0)  # Sunday 11/10
+        self.assertAlmostEqual(values[20], 0.9)  # Wednesday 21/10
+        self.assertAlmostEqual(values[23], 1.2 * 0.9)  # Saturday 24/10
+        with self.assertRaises(ValueError):
+            FactorAdjustments.model_validate({"month_cycle": [1.1, 1.0]})
+        with self.assertRaises(ValueError):
+            FactorAdjustments.model_validate({"month_cycle": [2.5, 1.0, 1.0]})
         # The baseline forecast was never measured against the factors, so it does not take them.
         history = [{"date": (date(2026, 3, 1) - timedelta(days=59 - i)).isoformat(), "units_sold": 1 if i % 12 == 0 else 0, "stockout": False}
                    for i in range(60)]
@@ -552,6 +632,72 @@ class EngineTests(unittest.TestCase):
         self.assertIn("tet", events)  # Tet 2026 is on 17 February
         self.assertEqual([item["days_from_origin"] for item in events_in_window(date(2026, 1, 20)) if item["id"] == "tet"], [28])
         self.assertNotIn("tet_eve", events)
+
+
+class ListPriceEngineTests(unittest.TestCase):
+    """A model trained on a world whose list prices change, so the price features carry weight."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ds = generate(SimConfig(products=24, variants_per_product=2, days=640, seed=11, price_change_rate=3.0))
+        frame = ft.build(cls.ds, 0, stride=7, seed=3)
+        cls.engine = build_engine(cls.ds, frame, EngineConfig(sparse_rate=None))
+        view = builder.DatasetView(cls.ds)
+        cls.origin = 520
+        cls.skus = [int(s) for s in np.flatnonzero(view.listed_before(cls.origin) >= 90)[:8]]
+
+    def priced(self, sku, plan_factor=1.0):
+        prices = self.ds["regular_price"]
+
+        def mutate(item):
+            first = self.origin - len(item["history"])
+            for offset, day in enumerate(item["history"]):
+                day["regular_price"] = float(prices[sku, first + offset])
+            for day in item["plan"]:
+                day["regular_price"] = float(prices[sku, self.origin - 1]) * plan_factor
+        return payload(self.ds, sku, self.origin, mutate=mutate)
+
+    def test_list_price_response_is_monotone_holds_the_current_price_and_clips(self):
+        sku = self.skus[0]
+        item = self.priced(sku)
+        current = float(self.ds["regular_price"][sku, self.origin - 1])
+        as_of = date.fromisoformat(str(self.ds["dates"][self.origin - 1])).isoformat()
+
+        def ask(prices):
+            return self.engine.price_response(PriceResponseRequest.model_validate(
+                {"request_id": "p", "as_of": as_of, "days": 14, "list_prices": prices, "variant": item}))
+        out = ask([current * 0.9, current * 1.1, current * 1.5])
+        self.assertEqual(out["status"], "OK")
+        self.assertAlmostEqual(out["current_price"], current, places=2)
+        levels = [entry["list_price"] for entry in out["levels"]]
+        self.assertEqual(levels, sorted(levels))
+        self.assertEqual(len(levels), 4)  # the current price is always one of them
+        units = [entry["units"] for entry in out["levels"]]
+        self.assertEqual(units, sorted(units, reverse=True))
+        self.assertGreater(units[0], units[2])  # 10% cheaper sells more than 10% dearer
+        reference = next(entry for entry in out["levels"] if abs(entry["list_price"] - current) < 1e-6)
+        self.assertAlmostEqual(reference["uplift"], 0.0)
+        self.assertTrue(out["clipped"])
+        at_limit = ask([current * 1.2])["levels"][-1]
+        self.assertAlmostEqual(out["levels"][-1]["units"], at_limit["units"])  # +50% is simulated as +20%
+
+    def test_a_planned_price_change_is_explained(self):
+        results = self.engine.run(request_of(self.ds, [self.priced(sku, 1.2) for sku in self.skus], self.origin))["results"]
+        drivers = [driver for result in results for driver in result["drivers"] if driver["key"] == "price"]
+        self.assertTrue(drivers)
+        self.assertTrue(all(driver["effect"] < 0 for driver in drivers))  # dearer sells less
+        first_plan_day = date.fromisoformat(str(self.ds["dates"][self.origin])).isoformat()
+        for driver in drivers:
+            self.assertEqual(driver["change_date"], first_plan_day)  # the planned change is the newest
+            self.assertAlmostEqual(driver["to_price"] / driver["from_price"], 1.2, places=4)
+
+    def test_last_price_change_finds_the_newest_step_across_unknown_days(self):
+        origin = date(2026, 3, 1)
+        history = np.array([100, np.nan, 100, 120, np.nan, 120], dtype=np.float32)
+        self.assertEqual(last_price_change(history, np.full(3, np.nan, dtype=np.float32), origin),
+                         {"change_date": "2026-02-26", "from_price": 100.0, "to_price": 120.0})
+        self.assertEqual(last_price_change(history, np.array([np.nan, 108, 108], dtype=np.float32), origin)["change_date"], "2026-03-02")
+        self.assertIsNone(last_price_change(np.full(6, 100, dtype=np.float32), np.full(3, np.nan, dtype=np.float32), origin))
 
 
 class HttpLayerTests(unittest.TestCase):

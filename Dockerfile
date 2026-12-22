@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=user service.py features.py forecast_core.py ./
 COPY --chown=user abcml ./abcml
-COPY --chown=user artifacts/models/v2-deploy-synthetic-v3-yearly ./models/v2
+COPY --chown=user artifacts/models/v2-deploy-synthetic-v4-price ./models/v2
 COPY --chown=user artifacts/run-next-day-42 ./models/v1
 
 USER user
