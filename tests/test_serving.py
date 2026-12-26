@@ -362,10 +362,13 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn("served", plain["backtest"])  # an older backend sends no past corrections
         none = self._served_run(lambda i: 2, [])
         self.assertAlmostEqual(none["backtest"]["served"]["wape"], none["backtest"]["model"]["wape"], places=9)
-        # Every window had a level correction of 1.5 and weekday factors of 1.2: the served forecast is the model's x 1.8.
-        corrected = self._served_run(lambda i: 2, [{"as_of": cut, "calibration_scale": 1.5, "adjustments": {"weekday": [1.2] * 7}} for cut in cuts])
+        # Every window had a level correction of 1.5 and month factors of 1.2: the served forecast is the model's x 1.8.
+        corrected = self._served_run(lambda i: 2, [{"as_of": cut, "calibration_scale": 1.5, "adjustments": {"month_cycle": [1.2] * 3}} for cut in cuts])
         model_bias = corrected["backtest"]["model"]["bias"]
         self.assertAlmostEqual(corrected["backtest"]["served"]["bias"], (1 + model_bias) * 1.8 - 1, places=6)
+        # Weekday factors only share out each week, in the past weeks too: alike on every day, they change nothing.
+        shared = self._served_run(lambda i: 2, [{"as_of": cut, "calibration_scale": 1.5, "adjustments": {"weekday": [1.2] * 7}} for cut in cuts])
+        self.assertAlmostEqual(shared["backtest"]["served"]["bias"], (1 + model_bias) * 1.5 - 1, places=6)
         # Week by week, newest first, every method on the same weeks; the served forecast only when it was scored.
         weeks = corrected["backtest"]["weeks"]
         self.assertEqual([week["as_of"] for week in weeks], cuts)
@@ -487,13 +490,22 @@ class EngineTests(unittest.TestCase):
         adjusted = payload(self.ds, sku, self.origin, mutate=lambda item: item.update(variant_id="adj", adjustments={"weekday": weekday}))
         base, adj = self.run_engine([base_item, adjusted])["results"]
         origin = date.fromisoformat(str(self.ds["dates"][self.origin]))
-        expected = np.array([weekday[(origin + timedelta(days=step)).weekday()] for step in range(H)])
+        shop = np.array([weekday[(origin + timedelta(days=step)).weekday()] for step in range(H)])
+        expected = np.array(adj["weekday_multipliers"])
+        # The shop's pattern, rescaled for this product: the same days up and down, each week keeping the model's total.
+        for week in range(H // 7):
+            span = slice(week * 7, week * 7 + 7)
+            np.testing.assert_allclose(expected[span] / expected[span][0], shop[span] / shop[span][0])
         np.testing.assert_allclose(adj["factor_multipliers"], expected)
         np.testing.assert_allclose(np.array(adj["daily"]), np.array(base["daily"]) * expected)
+        for week in range(H // 7):
+            span = slice(week * 7, week * 7 + 7)
+            self.assertAlmostEqual(sum(adj["daily"][span]), sum(base["daily"][span]), places=6)
         self.assertEqual(base["factor_multipliers"], [1.0] * H)
+        self.assertIsNone(base["weekday_multipliers"])
         self.assertAlmostEqual(adj["totals"]["d7"], sum(adj["daily"][:7]))
-        # The bands come from the adjusted totals, and the model's comparison line still equals the totals.
-        self.assertGreater(adj["quantiles"]["d14"]["p90"], base["quantiles"]["d14"]["p90"])
+        # The weekday factor only shares out each week: the 28 days' total and its band stay the model's.
+        self.assertAlmostEqual(adj["totals"]["d28"], base["totals"]["d28"], places=6)
         line = next(entry for entry in adj["comparison"] if entry["model"] == adj["model"])
         for window in ("d7", "d14", "d28"):
             self.assertAlmostEqual(line["totals"][window], adj["totals"][window])
@@ -532,6 +544,18 @@ class EngineTests(unittest.TestCase):
             FactorAdjustments.model_validate({"overlaps": {"gift": {"buildup": 2.5}}})
         with self.assertRaises(ValueError):
             FactorAdjustments.model_validate({"weekday": [1, 1, 1, 1, 1, 1, 3]})
+        # With the forecast they go on, the weekday factors are rescaled week by week so each week keeps its total.
+        from abcml.serving.adjustments import weekday_multipliers
+        shop = FactorAdjustments.model_validate({"weekday": [0.9, 0.9, 1.0, 1.0, 1.0, 1.1, 1.1]})
+        base = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0] * 4)  # 5/10/2026 is a Monday
+        shared = weekday_multipliers(date(2026, 10, 5), H, shop, base)
+        for week in range(H // 7):
+            span = slice(week * 7, week * 7 + 7)
+            self.assertAlmostEqual(float((base[span] * shared[span]).sum()), float(base[span].sum()))
+        self.assertAlmostEqual(shared[5] / shared[0], 1.1 / 0.9)
+        self.assertLess(shared[5], 1.1)  # the busy weekend would have lifted the week: its factor gives a little back
+        np.testing.assert_allclose(weekday_multipliers(date(2026, 10, 5), H, shop), [0.9, 0.9, 1.0, 1.0, 1.0, 1.1, 1.1] * 4)
+        self.assertEqual(list(weekday_multipliers(date(2026, 10, 5), H, None, base)), [1.0] * H)
         # The month's phases (days 1-10, 11-20, 21 to the end) go on top of the weekday, every day.
         monthly = FactorAdjustments.model_validate({"weekday": [1, 1, 1, 1, 1, 1.2, 1], "month_cycle": [1.1, 1.0, 0.9]})
         values = day_multipliers(date(2026, 10, 1), np.zeros(H), monthly)

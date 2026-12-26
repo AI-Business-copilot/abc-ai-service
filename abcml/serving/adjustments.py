@@ -64,20 +64,45 @@ def event_phases(day: date) -> set:
     return found
 
 
-def day_multipliers(origin: date, discounts: np.ndarray, adjustments: FactorAdjustments | None, with_events: bool = True) -> np.ndarray:
+WEEK = 7
+
+
+def weekday_multipliers(origin: date, horizon: int, adjustments: FactorAdjustments | None, base: np.ndarray | None = None) -> np.ndarray:
+    """The weekday factor of each forecast day starting at `origin`; ones without one.
+
+    The shop's weekday pattern only shares out the week the model forecast: with `base`, the product's daily forecast before
+    the factors, each whole week from `origin` is rescaled so its total with the factors equals its total without them. The
+    shop's factors average 1, but a product whose forecast is already higher on some days would otherwise gain or lose a little.
+    A trailing part week is left as it is.
+    """
+    if adjustments is None or adjustments.weekday is None:
+        return np.ones(horizon)
+    values = np.array([adjustments.weekday[(origin + timedelta(days=step)).weekday()] for step in range(horizon)], dtype=float)
+    if base is None:
+        return values
+    for start in range(0, horizon - WEEK + 1, WEEK):
+        week = slice(start, start + WEEK)
+        total, weighted = float(base[week].sum()), float((base[week] * values[week]).sum())
+        if total > 0 and weighted > 0:
+            values[week] *= total / weighted
+    return values
+
+
+def day_multipliers(origin: date, discounts: np.ndarray, adjustments: FactorAdjustments | None, with_events: bool = True,
+                    base: np.ndarray | None = None) -> np.ndarray:
     """One multiplier per forecast day starting at `origin`; ones when nothing is adjusted.
 
     `with_events=False` reads the days as if no event fell on them, as the explanation does when it switches events off.
+    `base`, the daily forecast the multipliers go on, keeps each week's total under the weekday factor (`weekday_multipliers`).
     """
     horizon = len(discounts)
     result = np.ones(horizon)
     if adjustments is None:
         return result
+    weekdays = weekday_multipliers(origin, horizon, adjustments, base)
     for step in range(horizon):
         day = origin + timedelta(days=step)
-        factor = 1.0
-        if adjustments.weekday is not None:
-            factor *= adjustments.weekday[day.weekday()]
+        factor = float(weekdays[step])
         if adjustments.month_cycle is not None:
             factor *= adjustments.month_cycle[month_phase(day)]
         promoted = discounts[step] >= MIN_PROMOTION_DISCOUNT

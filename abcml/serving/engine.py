@@ -13,7 +13,7 @@ from abcml.features.level_baselines import reference_ready, weekday_daily
 from abcml.features.series import SeriesBatch, batch_from_payload, stack_batches
 from abcml.model.calibration import WINDOWS
 from abcml.model.predictor import Predictor
-from abcml.serving.adjustments import day_multipliers
+from abcml.serving.adjustments import day_multipliers, weekday_multipliers
 
 MODEL_NAME = "LIGHTGBM_V2"
 FALLBACK_NAME = "MEAN_28"
@@ -244,7 +244,7 @@ class Engine:
                     entry = next((item for item in past if item.as_of == cut_day), None)
                     scale = entry.calibration_scale if entry is not None and entry.calibration_scale is not None else 1.0
                     multipliers = day_multipliers(cut_day + timedelta(days=1), stacked.future_discount[position, :BACKTEST_STEP],
-                                                  entry.adjustments if entry is not None else None)
+                                                  entry.adjustments if entry is not None else None, base=daily[position, :BACKTEST_STEP])
                     collected[index]["served_model"].append(float((daily[position, :BACKTEST_STEP] * multipliers * mask[position]).sum()) * scale)
                     collected[index]["served_fallback"].append(float(baseline[position] * counted[position]) * scale)
                 for name in SIMPLE_METHODS:
@@ -298,7 +298,7 @@ class Engine:
         zeros = np.zeros_like(batch.future_discount)
 
         def served(units: np.ndarray, row: int, discounts: np.ndarray, with_events: bool) -> np.ndarray:
-            return units[row] * day_multipliers(origin, discounts[row], adjustments[row], with_events)
+            return units[row] * day_multipliers(origin, discounts[row], adjustments[row], with_events, base=units[row])
 
         without_events = without_events_of(features)
         promo_active = (batch.future_discount > 0).any(axis=1)
@@ -414,7 +414,7 @@ class Engine:
         _, daily = self.predictor.daily(stacked)
         # The shop's corrections follow each discount: a promotion factor only lifts the days the discount is deep enough.
         origin = as_of + timedelta(days=1)
-        daily = daily * np.stack([day_multipliers(origin, stacked.future_discount[row], request.variant.adjustments)
+        daily = daily * np.stack([day_multipliers(origin, stacked.future_discount[row], request.variant.adjustments, base=daily[row])
                                   for row in range(stacked.skus)])
         model_total = daily[:, start:end].sum(axis=1) + daily[:, horizon - 1] * beyond
         # The shop's promotion factor is one number measured on its own promotions (mostly 15-25% off); below 1 it can put a
@@ -488,7 +488,7 @@ class Engine:
             # The shop's weekday, promotion and event corrections were measured on the model's forecasts, so only those take them.
             origin = as_of + timedelta(days=1)
             multipliers = np.stack([
-                day_multipliers(origin, stacked.future_discount[index], item["variant"].adjustments) if use_model[index] else np.ones(schema.HORIZON)
+                day_multipliers(origin, stacked.future_discount[index], item["variant"].adjustments, base=daily_model[index]) if use_model[index] else np.ones(schema.HORIZON)
                 for index, item in enumerate(prepared)])
             chosen = np.where(use_model[:, None], daily_model * multipliers, daily_fallback)
             # A product's own correction applies to whichever forecast it gets; the shop-level one only to model forecasts.
@@ -531,6 +531,10 @@ class Engine:
                     "stockout_share": sum(day.stockout is True for day in recent) / len(recent),
                     "calibration_scale": float(scales[index]),
                     "factor_multipliers": [float(value) for value in multipliers[index]],
+                    # The weekday part of each day's multiplier, rescaled for this product so each week keeps its total; null
+                    # when no weekday factor applies.
+                    "weekday_multipliers": [float(value) for value in weekday_multipliers(origin, schema.HORIZON, item["variant"].adjustments, daily_model[index])]
+                    if use_model[index] and item["variant"].adjustments is not None and item["variant"].adjustments.weekday is not None else None,
                     "warnings": warnings,
                 }
         return {"request_id": request.request_id, "as_of": as_of.isoformat(), "api_version": "v2",
